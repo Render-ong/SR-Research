@@ -1,6 +1,6 @@
 # 贡献指南 · Contributing
 
-Thanks for wanting to improve SSR Researcher. This project is **source-available under a noncommercial
+Thanks for wanting to improve SR Research (Simulated Respondent Research). This project is **source-available under a noncommercial
 license** and is also offered commercially — so contribution licensing matters here. Please read
 [贡献许可](#贡献许可--contributor-license-grant) before opening a PR.
 
@@ -25,8 +25,8 @@ license** and is also offered commercially — so contribution licensing matters
 ## 开发环境
 
 ```bash
-git clone https://github.com/Render-ong/ssr-researcher.git
-cd ssr-researcher
+git clone https://github.com/Render-ong/SR-Research.git
+cd SR-Research
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install -r requirements.txt
 ```

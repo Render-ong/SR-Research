@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="avatars/expert.png" width="120" alt="SSR Researcher avatar">
+<img src="avatars/expert.png" width="120" alt="SR Research avatar">
 
-# SSR Researcher
+# SR Research
 
-**Simulated-respondent research for [WorkBuddy](https://www.workbuddy.cn)** — one isolated agent per persona,
+**Simulated Respondent Research for [WorkBuddy](https://www.workbuddy.cn)** — one isolated agent per persona,
 real web research per respondent, and Semantic Similarity Rating instead of asking the model for a number.
 
-[![CI](https://github.com/Render-ong/ssr-researcher/actions/workflows/ci.yml/badge.svg)](https://github.com/Render-ong/ssr-researcher/actions/workflows/ci.yml)
+[![CI](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml/badge.svg)](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml)
 [![tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)](#tests)
 [![python](https://img.shields.io/badge/python-3.10%2B-blue)](#run-the-scripts-directly-cli)
 [![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
@@ -91,8 +91,8 @@ first read looks coherent.
 **Run the scripts directly (CLI).**
 
 ```bash
-git clone https://github.com/Render-ong/ssr-researcher.git
-cd ssr-researcher
+git clone https://github.com/Render-ong/SR-Research.git
+cd SR-Research
 python -m pip install -r requirements.txt
 python -m pip install "git+https://github.com/pymc-labs/semantic-similarity-rating.git"
 HF_ENDPOINT=https://hf-mirror.com python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-small-zh-v1.5')"
@@ -319,10 +319,10 @@ synthetic-user research 实践，并结合中文问卷场景做了适配。
 引用本项目：
 
 ```bibtex
-@misc{ssr-researcher,
-  title  = {SSR Researcher: simulated-respondent research for WorkBuddy},
+@misc{sr-research,
+  title  = {SR Research (Simulated Respondent Research): simulated-respondent research for WorkBuddy},
   author = {Renderong},
   year   = {2026},
-  url    = {https://github.com/Render-ong/ssr-researcher}
+  url    = {https://github.com/Render-ong/SR-Research}
 }
 ```

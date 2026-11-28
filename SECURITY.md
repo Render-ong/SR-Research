@@ -5,7 +5,7 @@
 **不要**在公开 issue / PR / 讨论里披露安全细节。请走私下渠道：
 
 - 首选：GitHub → **Security** 标签页 → **Report a vulnerability**（Private vulnerability reporting）
-- 备用：邮件 `renderong@kmqingduan.cn`，主题前缀 `[SECURITY] ssr-researcher`
+- 备用：邮件 `renderong@kmqingduan.cn`，主题前缀 `[SECURITY] SR-Research`
 
 请尽量包含：受影响的脚本与版本、复现步骤、影响面（例如能否读取本地文件、能否把密钥写进档案）、
 以及你建议的修复方向。我们会在 **72 小时内**确认收到，并在修复发布后于 release notes 里致谢（除非你要求匿名）。

@@ -4,8 +4,8 @@ contact_links:
     url: https://www.workbuddy.cn/share/asset?shareCode=bH0DnmEEzNBWLDUXeRE0wn&sig=71YweYU5bavthnnG
     about: 打开专家跑一个 4-6 人的小研究，比读文档更快理解它能做什么
   - name: 文档与工作流
-    url: https://github.com/Render-ong/ssr-researcher/blob/main/skills/ssr-market-research/SKILL.md
+    url: https://github.com/Render-ong/SR-Research/blob/main/skills/ssr-market-research/SKILL.md
     about: 五个脚本的完整用法、归档必填项、方法铁律
   - name: 安全漏洞
-    url: https://github.com/Render-ong/ssr-researcher/blob/main/SECURITY.md
+    url: https://github.com/Render-ong/SR-Research/blob/main/SECURITY.md
     about: 请不要在公开 issue 里贴漏洞细节或密钥

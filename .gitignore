@@ -11,6 +11,7 @@ env/
 .dev-only/
 .dev-archive/
 .screenshots/
+.tmpcheck/
 *.zip
 *.tar.gz
 

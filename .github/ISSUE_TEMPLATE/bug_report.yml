@@ -7,7 +7,7 @@ body:
       value: |
         感谢反馈。为了让问题能被复现，请尽量把下面填完整。
         **不要贴 API Key、真实受访者原文、客户资料** —— 用占位符或最小示例代替。
-        安全漏洞请走 [SECURITY.md](https://github.com/Render-ong/ssr-researcher/blob/main/SECURITY.md)，不要开公开 issue。
+        安全漏洞请走 [SECURITY.md](https://github.com/Render-ong/SR-Research/blob/main/SECURITY.md)，不要开公开 issue。
 
   - type: input
     id: version
