@@ -75,7 +75,9 @@ scripts exist only to make the numbers reproducible.
 
 ## Quick start
 
-**In WorkBuddy (recommended).** Open the expert and say what you need to decide:
+### In WorkBuddy (recommended)
+
+Open the expert and say what you need to decide:
 
 ```text
 I want to test which of two soundproof-window selling points lands better
@@ -88,7 +90,7 @@ statistics → report → integrity check → human-validation checklist.
 Cost scales with panel size. Start with **10–15 personas, one round**; scale to 50–100 × 2 rounds only after the
 first read looks coherent.
 
-**Run the scripts directly (CLI).**
+### Run the scripts directly (CLI)
 
 ```bash
 git clone https://github.com/Render-ong/SR-Research.git
@@ -104,13 +106,17 @@ supported — see [EMBEDDING_SETUP.md](skills/ssr-market-research/references/EMB
 ## Repository layout
 
 ```text
-.codebuddy-plugin/plugin.json     expert manifest (name, version, license, prompts)
-agents/ai-consumer-sim-researcher.md   the expert's persona, boundaries, delivery rules
-skills/ssr-market-research/       SKILL.md + scripts + references + templates + examples
-avatars/expert.png                expert avatar (512×512)
-docs/MARKETPLACE_DEPLOYMENT.md    how the package is built and published
-tests/                            pipeline tests + local package validator
-LICENSE                           PolyForm Noncommercial 1.0.0
+.codebuddy-plugin/plugin.json         expert manifest (name, version, license, prompts)
+agents/ai-consumer-sim-researcher.md  the expert's persona, boundaries, delivery rules
+skills/ssr-market-research/           SKILL.md + scripts + references + templates + examples
+avatars/expert.png                    expert avatar (512×512)
+docs/MARKETPLACE_DEPLOYMENT.md        runtime defaults of the marketplace build
+docs/GITHUB_PUBLISH.md                how this repository is published and protected
+tests/                                pipeline tests + local package validator
+CONTRIBUTING.md, SECURITY.md          contribution terms, vulnerability reporting
+.github/                              CI workflow, issue forms, PR template
+requirements.txt                      optional deps for CLI use (local embeddings)
+LICENSE                               PolyForm Noncommercial 1.0.0
 ```
 
 ## Tests
