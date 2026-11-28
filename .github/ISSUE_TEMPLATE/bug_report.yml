@@ -1,0 +1,74 @@
+name: Bug 报告
+description: 报告一个可复现的问题（脚本报错、结果不对、归档校验失败）
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。为了让问题能被复现，请尽量把下面填完整。
+        **不要贴 API Key、真实受访者原文、客户资料** —— 用占位符或最小示例代替。
+        安全漏洞请走 [SECURITY.md](https://github.com/Render-ong/ssr-researcher/blob/main/SECURITY.md)，不要开公开 issue。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 见 `.codebuddy-plugin/plugin.json` 的 `version`，或 `git describe --tags`
+      placeholder: "1.2.5"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出问题的环节
+      options:
+        - 计划自检 / validate.py
+        - 扇出 / run_survey.py
+        - 合流 / collect_interviews.py
+        - 评分 / score_ssr.py
+        - 统计与校验 / run_store.py
+        - 专家行为（WorkBuddy 内对话）
+        - 文档 / 安装
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 实际发生了什么
+      description: 报错原文、关键输出、你期望的结果
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 能贴出最小命令序列最好（去掉你的私人路径与密钥）
+      placeholder: |
+        1. 用 3 个 persona、2 道题建一个档案
+        2. 跑 collect_interviews.py --plan ...
+        3. 看到 XXX
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 操作系统、Python 版本、WorkBuddy 版本、embedding 后端（local / openai / fallback）
+      placeholder: "Windows 11 / Python 3.13 / WorkBuddy 1.x / local bge-small-zh"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 自查
+      options:
+        - label: 我已搜索过现有 issue，没有重复
+          required: true
+        - label: 我贴出的内容里没有密钥、真实受访者原文或客户隐私
+          required: true

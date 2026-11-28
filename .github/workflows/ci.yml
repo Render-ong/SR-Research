@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The pipeline tests are stdlib-only by design: numpy / sentence-transformers /
+      # semantic-similarity-rating are all imported lazily inside the scoring code,
+      # and the one test that needs a local embedding model skips itself.
+      - name: Run pipeline tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      # Package-level checks: frontmatter parses as YAML, avatar is 512x512 and
+      # under 500 KB, links resolve, metadata meets the marketplace constraints.
+      - name: Validate expert package
+        run: python tests/validate_local.py

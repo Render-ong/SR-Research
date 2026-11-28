@@ -1,0 +1,75 @@
+{
+  "name": "ai-consumer-sim-researcher",
+  "version": "1.2.5",
+  "description": "WorkBuddy expert that runs any research question by simulating diverse respondents: a machine-checked study plan (decision, criteria, segments, place, answer-style mix) written and self-attacked before generation, one isolated stateless subagent per persona with criteria and web-verification injected into every task, per-question answers with a QA matrix appendix, controlled joint interviews for group decisions, resumable fan-out, bootstrap confidence intervals, a mandatory quality-review gate, a persistent persona library with verified-reflux, configurable questions and scales, true Semantic Similarity Rating scoring, and a fully archived research record.",
+  "author": {
+    "name": "Renderong",
+    "email": "renderong@users.noreply.github.com"
+  },
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "keywords": [
+    "simulated-respondents",
+    "research-simulation",
+    "market-research",
+    "concept-testing",
+    "pricing-research",
+    "policy-feedback",
+    "b2b-research",
+    "ssr-reporting"
+  ],
+  "agents": [
+    "./agents/ai-consumer-sim-researcher.md"
+  ],
+  "skills": [
+    "./skills/ssr-market-research"
+  ],
+  "expertType": "agent",
+  "agentName": "ai-consumer-sim-researcher",
+  "displayName": {
+    "en": "Generative Market Research Specialist",
+    "zh": "生成式市场调研专家"
+  },
+  "profession": {
+    "en": "Simulated Respondent Research Expert",
+    "zh": "模拟真人调研专家"
+  },
+  "displayDescription": {
+    "en": "Simulate respondents from different backgrounds in independent interviews: each persona gets a grounded profile, live web information and product understanding; SSR scoring quantifies answers reliably, delivering segmented insight and persona-verified research reports.",
+    "zh": "模拟不同背景的用户独立访谈，生成各角色真实资料，实时信息与产品理解，SSR评分稳定量化，分群洞察和角色验证的调研报告。"
+  },
+  "avatar": "avatars/expert.png",
+  "categoryId": "05-MarketingGrowth",
+  "defaultInitPrompt": {
+    "zh": "我要做一次调研：先问我要决定什么，再模拟足够多的目标人群独立访谈，输出分群结论、反对意见和报告。",
+    "en": "I need a research study: first ask what decision I am making, then simulate enough respondents in independent interviews and deliver segment findings, objections and a report."
+  },
+  "plugin": "ai-consumer-sim-researcher",
+  "tags": [
+    {
+      "en": "Simulated Respondent Interviews",
+      "zh": "模拟真人独立访谈"
+    },
+    {
+      "en": "Market Research or Any Study Type",
+      "zh": "市场调研或任意调研类型"
+    },
+    {
+      "en": "SSR Scoring & Archive",
+      "zh": "SSR评分与完整档案"
+    }
+  ],
+  "quickPrompts": [
+    {
+      "zh": "我要做一次调研：先问我要决定什么，再模拟足够多的目标人群独立访谈，输出分群结论、反对意见和报告。",
+      "en": "I need a research study: first ask what decision I am making, then simulate enough respondents in independent interviews and deliver segment findings, objections and a report."
+    },
+    {
+      "zh": "模拟 50 个不同背景的用户独立访谈，测试我的产品卖点，给出排名和反对意见。",
+      "en": "Simulate 50 users from different backgrounds in independent interviews to test my product's selling points; give a ranking and the objections."
+    },
+    {
+      "zh": "做一次非市场调研：模拟住户对社区改造方案的反应，找出误读点、阻力和可接受的配套条件。",
+      "en": "Run a non-market study: simulate residents reacting to a community renovation plan, surfacing misreadings, resistance and acceptable conditions."
+    }
+  ]
+}

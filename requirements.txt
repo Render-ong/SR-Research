@@ -1,0 +1,30 @@
+# --- True SSR core (required for all research-grade backends) ---
+# Provides the semantic similarity rating compute / ResponseRater component.
+# Not on PyPI; install from source (the expert runs this command):
+#   pip install git+https://github.com/pymc-labs/semantic-similarity-rating.git
+# Declared here so `pip install -r requirements.txt` gets it in one step.
+# NOTE: this line needs `git` on PATH. If pip fails on it alone, install the
+# rest with `pip install numpy polars sentence-transformers` and then run the
+# git+ install command separately (see references/EMBEDDING_SETUP.md).
+semantic-similarity-rating @ git+https://github.com/pymc-labs/semantic-similarity-rating.git
+numpy>=1.24.0
+polars>=0.20.0
+
+# --- Local embedding backend (--backend local / auto, DEFAULT) ---
+# Default Chinese model: BAAI/bge-small-zh-v1.5 (changeable via --local-model).
+# New users do NOT install anything manually: the expert runs the install
+# commands from references/EMBEDDING_SETUP.md after the user approves network.
+# score_ssr.py only downloads the model when --allow-download is passed.
+sentence-transformers>=2.2.0
+
+# --- OpenAI-compatible embedding backend (--backend openai) ---
+# Not required: score_ssr.py uses urllib directly. Only needed if you want
+# the official Python client for other tooling.
+# openai>=1.0.0
+
+# --- Live web research ---
+# The agent uses WorkBuddy's built-in web search and writes the research pack;
+# no search API key or Python client is required.
+
+# --- Tests ---
+pytest>=8.0.0

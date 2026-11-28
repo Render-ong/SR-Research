@@ -1,0 +1,50 @@
+name: 功能建议
+description: 提出新量表、新调研类型、新后端或流程改进
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提建议前请先看一眼本项目的两条原则，能省一轮讨论：
+        1. **脚本只做确定性的事**（计算、校验、落盘）；需要判断的（写计划、写人设、写报告）交给 agent。
+        2. **可复现优先于方便**：任何会改变历史档案口径的改动，都要有迁移或兼容说明。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决的场景
+      description: 你手上是什么决策、现在卡在哪一步
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望它怎么工作
+      description: 输入是什么、期望输出什么、怎么判断它做对了
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 类型
+      options:
+        - 新量表 / 新锚定
+        - 新调研类型（工作流或模板）
+        - 新 embedding 后端
+        - 统计与报告口径
+        - 文档与示例
+        - 其他
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 我确认
+      options:
+        - label: 这个建议没有把判断类工作塞进脚本
+          required: false
+        - label: 我愿意提交 PR 实现它（可选）
+          required: false
