@@ -153,7 +153,7 @@ One test skips when no local embedding model is installed; everything else runs 
 | Internal business use, client work, embedding in a commercial product | **Commercial license required** |
 | SaaS / hosted service, resale | **Commercial license required** |
 
-Commercial licensing: **https://www.render-on.com**
+Commercial licensing: **renderong@kmqingduan.cn**
 
 Output produced by the expert is AI-simulated inference and does not constitute evidence about a real population.
 
@@ -312,7 +312,7 @@ output/runs/<run_id>/
 - **免费**：个人学习、研究、教学、测试、业余项目；慈善机构、教育机构、公共研究机构、公共安全与卫生机构、环保组织、政府机构的使用。
 - **需要商业授权**：企业内部使用（含内部业务与内部调研）、为客户代做项目、集成进商业产品或服务、SaaS 或托管服务、二次销售、用于获客/定价/营销等经营决策支持。
 
-商业授权联系：https://www.render-on.com
+商业授权联系：**renderong@kmqingduan.cn**
 
 **这不是 OSI 认可的开源许可**——源码公开可读可改，但商业使用需另行付费授权。本专家产出的调研结果是 AI 模拟推断，不构成真实人群证据。
 
