@@ -457,7 +457,9 @@ Key / 模型名由用户自己申请和填写，**不代填、不写死、不写
 python $S/run_store.py analyze --run-dir "$RUN" --dims archetype,age,income,role,budget
 ```
 
-输出 `05_scores/summary.json`（`overall` / `distribution` / `stability` / `uncertainty` / `contract` / `research` / `segments` / `joint_groups` / `longitudinal`（`--against` 时） / `warnings`）与 `06_analysis/segments.json`。
+输出 `05_scores/summary.json`（`overall` / `coverage_split` / `distribution` / `stability` / `uncertainty` / `contract` / `research` / `segments` / `joint_groups` / `longitudinal`（`--against` 时） / `warnings`）与 `06_analysis/segments.json`。
+
+`coverage_split` 是**只读呈现**：从 `scores.json[*].meta.refused_qids` 数出「完整回答 / 含拒答」各几份、逐人拒了哪几题。含拒答的 `response` 仍与完整回答同权计入 `overall.mean_score`（PMF 聚合口径），所以总体读数会偏向愿意谈敏感题的人——报告要如实写出这个差异，**不要按人设分组重算两个均分来「修正」**（逐行算术平均与 PMF 口径不可比）。问卷模式与旧归档没有该键时 `available=false`，写「本归档未记录逐题覆盖度」，不要写成「0 个拒答」。
 
 **读区间先看四个数**（都在 `summary.uncertainty`）：`n_eff`（有效样本量，**这才是样本量**）、`deff`（设计效应）、`rho` + `rho_source`（同一人设多轮之间的相关；每人轮次 <3 时只能按 0.7 假设并标 `assumed`，需核实）、`mdd`（可检测差异）。**调用次数不是样本量**：1000 次调用、30 个人设、轮次间 ρ=0.7 时 `n_eff` 只有 137，"跑了一万次"在统计上没有意义。区间按**人设**整簇重抽，它覆盖人设间变异，**不含**真人抽样误差与锚定误差（`uncertainty.coverage` 里写明了哪几项没覆盖）。
 

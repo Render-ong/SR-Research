@@ -656,7 +656,20 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 **文档修了 5 处不一致**：`SKILL.md` §6e 表格仍写「六态」，且误称「提纲 = 主持人 + 全部受访者共用同一份」（受访者看见提纲就等于背台词，与同节正文、任务卡、受访者模板直接冲突）；Agent MD 与 `MARKETPLACE_DEPLOYMENT.md` 仍写「六种回答方式」；§12 状态行仍说 P1 全未做（第七态已在 §12.9f/§12.9g 落地）；README 的 64 tests / 74 badge 与目录树缺 `guide.json`、`transcripts/`、`coverage.json`；「每人至少 2 次独立回答」没写 `--dialogue` 的例外。历史小节里「当时未做/没证明」的表述统一加上了指向 §12.9f/§12.9g 的注记，避免被读成当前状态。
 
-**测试套件没覆盖、这轮用探针逐项复核过的 4 个行为**：`too_much_refusing`（占比 21% 命中）、问卷模式 `refusing_downgraded: true` 且份额并回 `deliberate`、陈旧任务卡 `task_stale: ["p001"]` + 说明文字、单人拒 3 个 topic 时 `refusal_over_cap {"p001": 3}` 且告警。这四项此前只在 gitignored 的一次性脚本里验过，不在 139 条测试里——**仍是已知的覆盖缺口**，但行为经真跑复现。
+**当时测试套件没覆盖、那轮用探针逐项复核过的 4 个行为**：`too_much_refusing`（占比 21% 命中）、问卷模式 `refusing_downgraded: true` 且份额并回 `deliberate`、陈旧任务卡 `task_stale: ["p001"]` + 说明文字、单人拒 3 个 topic 时 `refusal_over_cap {"p001": 3}` 且告警。这四项当时只在 gitignored 的一次性脚本里验过，不在当时的 139 条测试里；**§12.9i 已把它们补成正式单测**，不再是覆盖缺口。
+
+### 12.9i 独立复核后的口径收口（2026-12-08）
+
+外部复核给 8.8/10，指出一条本轮新能力带出的真实读数问题：**只答了 4/6 题的人，其 `response` 仍与完整回答同权计入 `overall.mean_score`，而 `summary.json` 没告诉读者这件事**。独立核验后，复核的表述有两点要修正：
+
+1. `refused_qids` 并没有丢：`collect_interviews.py` 写进 `responses.json`，`score_ssr.normalize_response` 把 extra 原样塞进 `meta`，`scores.json[*].meta` 里一直带着它。缺的是 `run_store.py analyze` **不消费、不呈现**——这是呈现缺口，不是数据缺失，所以修复不必改 collect 或评分链路。
+2. 复核建议的「输出完整回答者 / 含拒答者两套均分」会撞口径：`overall.mean_score` 是 `survey_pmf × LIKERT` 的 **PMF 聚合**，不是逐行 `score` 的算术平均。按 `refused_qids` 分组对 `rows[*].score` 求平均，得到的两个数字与 overall 不同定义、不可比——正是 §12.9g 刚修掉的「同名不同义」。
+
+**所以只做兼容版**：`analyze` 新增 `summary.coverage_split`（`available` / `n_full` / `n_partial` / `partial` 逐人清单 / `note`），有含拒答样本时往 `warnings` 加一条口径警示；`templates/report.md` 要求报告如实写出人数与清单。**`overall.mean_score` 一个数未动、评分内核未动、不产出任何分层均分**；问卷模式与旧归档没有该键时 `available=false`，不把「不知道」写成「0 个拒答」。要真正分层比较，须按组重新聚合 PMF，那属于改评分内核，留到有真实数据时再定。
+
+同时把复核点名的 4 条防御路径补成正式单测（`too_much_refusing` 正反两面、`refusing_downgraded` 且断言 manifest 一致、`task_stale` 且断言旧卡未被覆盖、`refusal_over_cap {"p001": 3}`），外加 `coverage_split` 自身两条（含拒答 / 旧档案）：共 7 条，`unittest discover` **146 条全绿（1 跳过）**。此前「只有真跑、没有回归」的格子已关闭。
+
+**仍未做**（复核建议 3）：3–5 个概念 × 30–50 人的真人锚定实验。Agent 只能准备协议与校验器，替代不了真人被试，且与本次打包上传解耦。
 
 ### 12.10 明确不做
 

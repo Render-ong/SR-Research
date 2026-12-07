@@ -779,6 +779,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     persona_urls: Dict[str, set] = defaultdict(set)
     persona_meta: Dict[str, Dict[str, Any]] = {}
     dialogue_run = False
+    # 逐题覆盖度：collect 在对话模式把 refused_qids 写进 responses.json，score_ssr
+    # 又把它原样带进 scores.json[*].meta。这里只**呈现**，不改任何权重。
+    coverage_known = False
+    partial_rows: List[Dict[str, Any]] = []
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             raise SystemExit(
@@ -786,6 +790,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         meta = row.get("meta") or {}
         persona = meta.get("persona") or {}
         pid = str(persona.get("id") or "?")
+        if "refused_qids" in meta:
+            coverage_known = True
+            refused = [str(q) for q in (meta.get("refused_qids") or [])
+                       if str(q).strip()]
+            if refused:
+                partial_rows.append({"persona_id": pid,
+                                     "refused_qids": sorted(refused),
+                                     "n_refused": len(refused)})
         raw_score = row.get("score")
         try:
             value = float(raw_score)
@@ -928,6 +940,33 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     likert = list(overall["likert"] or [])
     pmf = overall["survey_pmf"] or []
     warnings: List[str] = []
+    # 复核发现的读数口径问题：只答了 4/6 题的人，response 仍会进 SSR 并与完整
+    # 回答同权计入 overall。这里不重算任何分数——overall.mean_score 是 PMF 聚合
+    # 口径，按组对逐行 score 求算术平均得到的数字与它不同定义、不可比，写出来
+    # 只会制造第二个「同名不同义」。所以只把「谁、拒了哪几题」摆到台面上。
+    coverage_split: Dict[str, Any] = {
+        "available": coverage_known,
+        "n_full": (len(rows) - len(partial_rows)) if coverage_known else None,
+        "n_partial": len(partial_rows) if coverage_known else None,
+        "partial": sorted(partial_rows, key=lambda d: d["persona_id"]),
+        "note": (
+            "只呈现逐题覆盖度，不改变评分：含拒答的 response 由未拒答题的原话拼成，"
+            "仍与完整回答同权计入 overall.mean_score（PMF 聚合口径）。"
+            "这里不给按组重算的均分——逐行算术平均与 PMF 口径不可比；"
+            "如需分层比较，须按组重新聚合 PMF。"
+            if coverage_known else
+            "本归档未记录逐题覆盖度（问卷模式或旧版 collect 产物），"
+            "无法区分完整回答与含拒答回答。"
+        ),
+    }
+    if partial_rows:
+        names = "、".join(
+            f"{d['persona_id']}({d['n_refused']}题)"
+            for d in coverage_split["partial"][:5])
+        warnings.append(
+            f"{len(partial_rows)} 份回答含拒答（{names}）：这些 response 只由未拒答题拼成，"
+            "却仍与完整回答同权计入 overall.mean_score，总体读数会偏向愿意谈敏感题的人。"
+            "清单见 summary.coverage_split；本摘要不提供与之不可比的分层均分。")
     if pmf and len(pmf) != len(likert):
         warnings.append(
             f"survey_pmf 有 {len(pmf)} 档、likert 有 {len(likert)} 档，分布按较短者截断；"
@@ -1043,6 +1082,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "generated_at": now_iso(),
         "run_id": (read_json(run_dir / "00_meta" / "run.json", {}) or {}).get("run_id", run_dir.name),
         "overall": overall,
+        "coverage_split": coverage_split,
         "distribution": distribution,
         "stability": stability,
         "uncertainty": uncertainty,

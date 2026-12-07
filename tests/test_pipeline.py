@@ -3831,5 +3831,273 @@ class DialogueInterviewTests(unittest.TestCase):
             self.assertIn("--wave", proc.stderr)
 
 
+class ReviewDefencePathsTests(unittest.TestCase):
+    """复核建议 1/2 的回归：4 条此前只有真跑/手工验证、没有断言的防御路径，
+    加上建议 1 新增的 ``coverage_split`` 呈现字段本身。
+
+    刻意走子进程 CLI 而不是直接调纯函数：这四处的输出都在 ``main()`` 里，
+    只测辅助函数等于没测到「脚本到底会不会把它报出来」——而漏报正是它们
+    最贵的失败方式。
+    """
+
+    PERSONAS = ["id,archetype,age,income,role",
+                "p001,A,32,10-20万,业主", "p002,B,41,20-30万,设计师"]
+    LONG = ("临街，夜里重卡一趟接一趟，孩子刚睡就被吵醒，窗框边上还漏风，"
+            "冬天能感觉到冷气往里钻，去年邻居换窗拖了半个月，家里全是灰。") * 2
+    QITEMS = [
+        {"qid": "q1", "text": "现在这扇窗你哪里最不满意？"},
+        {"qid": "q2", "text": "上一次被吵醒是什么时候？"},
+        {"qid": "q3", "text": "如果要换，你会先看什么？"},
+    ]
+
+    @staticmethod
+    def _text_files(t: Path) -> tuple[Path, Path, Path]:
+        personas = t / "personas.csv"
+        personas.write_text("\n".join(ReviewDefencePathsTests.PERSONAS) + "\n",
+                            encoding="utf-8")
+        brief = t / "brief.md"
+        brief.write_text("# 简报\n", encoding="utf-8")
+        questions = t / "questions.json"
+        questions.write_text(json.dumps({"questions": ReviewDefencePathsTests.QITEMS},
+                                        ensure_ascii=False), encoding="utf-8")
+        return personas, brief, questions
+
+    @staticmethod
+    def _guide(t: Path, questions: Path, name: str = "guide.json",
+               label: str = "现状") -> Path:
+        guide = t / name
+        guide.write_text(json.dumps({
+            "guide_id": "g1", "version": 1,
+            "questions_sha256": hashlib.sha256(questions.read_bytes()).hexdigest(),
+            "topics": [
+                {"topic_id": "T1", "label": label, "main_qids": ["q1"],
+                 "probe_targets": [], "probe_depth_max": 2, "off_limits": []},
+                {"topic_id": "T2", "label": "经历", "main_qids": ["q2"],
+                 "probe_targets": [], "probe_depth_max": 2, "off_limits": []},
+                {"topic_id": "T3", "label": "下次决定", "main_qids": ["q3"],
+                 "probe_targets": [], "probe_depth_max": 1, "off_limits": []},
+            ],
+            "global_off_limits": [], "stop_rules": {"max_turns": None},
+        }, ensure_ascii=False), encoding="utf-8")
+        return guide
+
+    @staticmethod
+    def _plan(t: Path, modes: dict) -> Path:
+        plan = t / "plan.json"
+        plan.write_text(json.dumps({
+            "decision": {"question": "要不要买？", "type": "price", "unit": "individual",
+                         "criteria": [{"id": "c1", "label": "参照价",
+                                       "question": "拿什么比？", "terms": ["参照", "比"],
+                                       "test": "有对比", "why": "x"}]},
+            "place": {"mode": "independent"},
+            "people": {"population": "业主", "segments": []},
+            "answers": {"modes": modes, "web_check": False},
+        }, ensure_ascii=False), encoding="utf-8")
+        return plan
+
+    # --- 1. too_much_refusing -------------------------------------------
+    def test_plan_gate_flags_too_much_refusing(self) -> None:
+        """拒答占比超 20% 必须出现在 by_code 里，否则分母被吃掉而没人看见。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plan = self._plan(t, {"deliberate": 0.55, "refusing": 0.30,
+                                  "perfunctory": 0.15})
+            proc = run(VALIDATE_SCRIPT, "plan", "--plan", str(plan))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertIn("too_much_refusing", report["by_code"])
+            self.assertGreaterEqual(report["n_warnings"], 1)
+
+    def test_plan_gate_does_not_flag_a_normal_refusing_share(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plan = self._plan(t, {"deliberate": 0.60, "refusing": 0.06,
+                                  "perfunctory": 0.34})
+            proc = run(VALIDATE_SCRIPT, "plan", "--plan", str(plan))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("too_much_refusing", json.loads(proc.stdout)["by_code"])
+
+    # --- 2. refusing_downgraded ----------------------------------------
+    def test_questionnaire_run_reports_refusing_downgraded(self) -> None:
+        """问卷模式没有 refused 通道：份额并回 deliberate 必须显式报出，不能静默。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas, brief, questions = self._text_files(t)
+            plan = self._plan(t, {"deliberate": 0.50, "affective": 0.12,
+                                  "herd": 0.10, "habit": 0.08, "constrained": 0.05,
+                                  "perfunctory": 0.05, "refusing": 0.10})
+            tasks = t / "interviews"
+            proc = run(SURVEY_SCRIPT, "--brief", str(brief),
+                       "--personas", str(personas), "--questions", str(questions),
+                       "--plan", str(plan), "--tasks-dir", str(tasks),
+                       "--out", str(t / "responses.json"))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertTrue(summary["refusing_downgraded"])
+            self.assertIn("并回 deliberate", summary["refusing_note"])
+            self.assertNotIn("refusing", summary["answer_modes"])
+            manifest = json.loads((tasks / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["refusing_downgraded"])
+            self.assertNotIn("refusing", set(manifest["answer_modes"].values()))
+
+    # --- 3. task_stale --------------------------------------------------
+    def test_stale_task_cards_are_reported_not_overwritten(self) -> None:
+        """提纲换了但 transcript 还在：卡不能自动覆盖，必须点名哪些人是旧卡。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas, brief, questions = self._text_files(t)
+            guide1 = self._guide(t, questions)
+            plan = self._plan(t, {"deliberate": 1.0})
+            tasks = t / "interviews"
+            out = t / "responses.json"
+
+            def survey(guide: Path) -> subprocess.CompletedProcess:
+                return run(SURVEY_SCRIPT, "--brief", str(brief),
+                           "--personas", str(personas), "--questions", str(questions),
+                           "--plan", str(plan), "--guide", str(guide), "--dialogue",
+                           "--tasks-dir", str(tasks), "--out", str(out))
+
+            first = survey(guide1)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertEqual(json.loads(first.stdout)["task_stale"], [])
+            card = tasks / "tasks" / "p001.md"
+            before = card.read_bytes()
+            original_sha = json.loads(first.stdout)["dialogue"]["guide_sha256"]
+
+            tr = tasks / "transcripts"
+            tr.mkdir(parents=True, exist_ok=True)
+            for pid in ("p001", "p002"):
+                (tr / f"{pid}__w1.jsonl").write_text(
+                    json.dumps({"turn": 1, "wave": 1, "speaker": "interviewer",
+                                "kind": "main", "ask_id": "q1", "qid": "q1",
+                                "topic_id": "T1", "probe_level": 0, "text": "问一句"},
+                               ensure_ascii=False) + "\n", encoding="utf-8")
+
+            guide2 = self._guide(t, questions, name="guide2.json", label="现状（改过）")
+            second = survey(guide2)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            summary = json.loads(second.stdout)
+            self.assertNotEqual(summary["dialogue"]["guide_sha256"], original_sha)
+            self.assertEqual(summary["task_stale"], ["p001", "p002"])
+            self.assertIn("没有重写", summary["task_stale_note"])
+            # 旧卡必须原样留着：自动覆盖会打断进行中的访谈。
+            self.assertEqual(card.read_bytes(), before)
+
+    # --- 4. refusal_over_cap -------------------------------------------
+    @staticmethod
+    def _skeleton(t: Path) -> Path:
+        rows = [{
+            "persona": {"id": pid, "archetype": "A", "age": "32",
+                        "income": "10-20万", "role": "业主"},
+            "replicate": 1, "interview_mode": True,
+            "questions": ReviewDefencePathsTests.QITEMS,
+            "response": "", "qa": [], "answer_mode": "deliberate",
+            "min_answer_chars": 40,
+        } for pid in ("p001", "p002")]
+        path = t / "responses.json"
+        path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_refusal_over_cap_is_reported_in_the_audit(self) -> None:
+        """一个人拒 3 个 topic（cap=2）必须在 coverage 账本里点名，不能只写成 3 个 refused。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _, _, questions = self._text_files(t)
+            guide = self._guide(t, questions)
+            skeleton = self._skeleton(t)
+            tr = t / "transcripts"
+
+            # p001 拒掉 T1/T2/T3，另在提纲外的 T4 正常作答（否则 response 全空）。
+            rows_refuse = []
+            for qid, tid in (("q1", "T1"), ("q2", "T2"), ("q3", "T3")):
+                rows_refuse.append({"speaker": "interviewer", "kind": "main",
+                                    "ask_id": qid, "qid": qid, "topic_id": tid,
+                                    "probe_level": 0, "text": "问一句"})
+                rows_refuse.append({"speaker": "respondent", "kind": "main",
+                                    "ask_id": qid, "qid": qid, "topic_id": tid,
+                                    "probe_level": 0, "refused": True,
+                                    "text": "这个我不想细说，换个话题。"})
+            rows_refuse += [
+                {"speaker": "interviewer", "kind": "main", "ask_id": "q4",
+                 "qid": "q4", "topic_id": "T4", "probe_level": 0, "text": "问一句"},
+                {"speaker": "respondent", "kind": "main", "ask_id": "q4",
+                 "qid": "q4", "topic_id": "T4", "probe_level": 0, "text": self.LONG},
+            ]
+            rows_full = []
+            for qid, tid in (("q1", "T1"), ("q2", "T2"), ("q3", "T3")):
+                rows_full.append({"speaker": "interviewer", "kind": "main",
+                                  "ask_id": qid, "qid": qid, "topic_id": tid,
+                                  "probe_level": 0, "text": "问一句"})
+                rows_full.append({"speaker": "respondent", "kind": "main",
+                                  "ask_id": qid, "qid": qid, "topic_id": tid,
+                                  "probe_level": 0, "text": self.LONG})
+            DialogueInterviewTests._transcript(tr / "p001__w1.jsonl", rows_refuse)
+            DialogueInterviewTests._transcript(tr / "p002__w1.jsonl", rows_full)
+
+            proc = run(COLLECT_SCRIPT, "--responses", str(skeleton),
+                       "--transcripts", str(tr), "--guide", str(guide),
+                       "--min-chars", "40")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            audit = json.loads(proc.stdout)
+            self.assertEqual(audit["coverage"]["refusal_over_cap"], {"p001": 3})
+            self.assertTrue(any("超过上限" in w for w in audit["warnings"]))
+
+    # --- 5. coverage_split ---------------------------------------------
+    @staticmethod
+    def _analyze(t: Path, rows: list[dict]) -> dict:
+        run_dir = t / "run"
+        (run_dir / "05_scores").mkdir(parents=True, exist_ok=True)
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "pricing",
+            "embedding_model": "bge-small-zh", "likert": [1, 2, 3, 4, 5],
+            "n_responses": len(rows), "mean_score": 3.0,
+            "survey_pmf": [0.1, 0.2, 0.4, 0.2, 0.1], "responses": rows,
+        }, ensure_ascii=False), encoding="utf-8")
+        proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir))
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+
+    def test_analyze_exposes_partial_coverage_without_changing_overall(self) -> None:
+        """拒答者分数口径：只呈现差异，不改 overall，也不造不可比的分层均分。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            summary = self._analyze(t, [
+                {"score": 2.6, "meta": {"persona": {"id": "p001"},
+                                        "refused_qids": ["q3", "q5"]}},
+                {"score": 3.4, "meta": {"persona": {"id": "p002"},
+                                        "refused_qids": []}},
+                {"score": 3.1, "meta": {"persona": {"id": "p003"},
+                                        "refused_qids": []}},
+            ])
+            cs = summary["coverage_split"]
+            self.assertTrue(cs["available"])
+            self.assertEqual(cs["n_full"], 2)
+            self.assertEqual(cs["n_partial"], 1)
+            self.assertEqual(cs["partial"], [{"persona_id": "p001",
+                                              "refused_qids": ["q3", "q5"],
+                                              "n_refused": 2}])
+            self.assertIn("不可比", cs["note"])
+            self.assertTrue(any("含拒答" in w for w in summary["warnings"]))
+            # 关键：PMF 聚合口径的 overall 一个数都没动。
+            self.assertEqual(summary["overall"]["mean_score"], 3.0)
+            self.assertEqual(summary["overall"]["n_responses"], 3)
+
+    def test_old_archives_say_coverage_is_unknown_not_zero(self) -> None:
+        """问卷模式/旧版 collect 没有该键：不能把「不知道」写成「0 个拒答」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            summary = self._analyze(t, [
+                {"score": 2.6, "meta": {"persona": {"id": "p001"}}},
+                {"score": 3.4, "meta": {"persona": {"id": "p002"}}},
+            ])
+            cs = summary["coverage_split"]
+            self.assertFalse(cs["available"])
+            self.assertIsNone(cs["n_full"])
+            self.assertIsNone(cs["n_partial"])
+            self.assertEqual(cs["partial"], [])
+            self.assertIn("未记录", cs["note"])
+            self.assertFalse(any("含拒答" in w for w in summary["warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main()

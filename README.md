@@ -8,7 +8,7 @@
 real web research per respondent, and Semantic Similarity Rating instead of asking the model for a number.
 
 [![CI](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml/badge.svg)](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-139%20passing-brightgreen)](#tests)
+[![tests](https://img.shields.io/badge/tests-146%20passing-brightgreen)](#tests)
 [![python](https://img.shields.io/badge/python-3.10%2B-blue)](#run-the-scripts-directly-cli)
 [![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 
@@ -134,13 +134,19 @@ LICENSE                               PolyForm Noncommercial 1.0.0
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py" -v   # 139 tests, stdlib only
+python -m unittest discover -s tests -p "test_*.py" -v   # 146 tests, stdlib only
 python tests/validate_local.py                            # package structure, links, avatar, metadata
 ```
 
 The suite covers the full pipeline end to end — plan gating, fan-out isolation, merge/audit, SSR scoring,
 bootstrap CIs over personas, archive verification, cross-stimulus ranking gates, calibration states, and the failure modes that used to be silent (mismatched question ids,
 legacy answers mixed into a per-question archive, mis-parsed income buckets).
+
+It also pins the dialogue-era paths that previously had only manual verification — refusal-cap
+overage, questionnaire-mode downgrade of `refusing`, stale task-card fingerprints, the refusal-share
+gate — plus the `coverage_split` read-out. `run_store.py analyze` reports how many responses came
+from partial coverage (refused topics) **without recomputing any score**: `overall.mean_score` is a
+PMF aggregate, so a per-group arithmetic mean would not be comparable with it.
 
 One test skips when no local embedding model is installed; everything else runs with **no third-party packages**.
 
