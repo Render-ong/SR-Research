@@ -22,6 +22,7 @@ Use --strict to abort instead of silently producing fallback numbers.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -89,7 +90,27 @@ APPEAL_SETS: Dict[str, List[str]] = {
     "attention": ["我不会想多看一眼", "偶尔会留意一下", "会把它放在备选里", "会主动去了解", "会立刻想拥有"],
 }
 
+# 定价尺子：锚定句里**不得出现**被测物。v1 的五句全是「贵/价格/划算/预算」，
+# 与回答共享主题词，余弦里有一部分在测「有没有聊到钱」而不是「接不接受」。
+# v2 把价格语义从尺子拿掉，价格只出现在被测的方案文本里；五组同向（接不接受）。
 PRICING_SETS: Dict[str, List[str]] = {
+    "acceptance": ["我完全不能接受这个条件", "我大概不会接受这个条件",
+                   "我说不好能不能接受这个条件", "我大概能接受这个条件",
+                   "我很乐意接受这个条件"],
+    "fairness": ["这对我是明显不公平的", "这对我是有点不公平的",
+                 "这对我也就算个公道", "这对我是比较公道的", "这对我是非常公道的"],
+    "willingness": ["我不会为它掏这笔钱", "我大概不会为它掏这笔钱",
+                    "我要再想一想才能决定", "我愿意为它掏这笔钱",
+                    "我会毫不犹豫掏这笔钱"],
+    "choice_stance": ["我会直接放弃这个选项", "我倾向于放弃这个选项", "我拿不定主意",
+                      "我倾向于选这个选项", "我会直接选这个选项"],
+    "recommendation": ["我会劝别人别选它", "我不会主动提起它", "别人问起我会如实说",
+                       "我会向别人推荐它", "我会主动向别人推荐它"],
+}
+
+# v1 只为一件事存在：复现 2026-12 之前的老档案（那些 scores.json 就是用这套尺子
+# 算出来的）。`validate.py anchors` 会把它判死，这是对的——不要在新研究里用它。
+PRICING_V1_SETS: Dict[str, List[str]] = {
     "value_for_money": ["贵得无法接受", "明显偏贵", "价格还算合理", "比较划算", "非常划算"],
     "acceptance": ["这个价格我绝不会考虑", "这个价格我大概不会考虑", "这个价格我可以考虑", "这个价格我大概率会接受", "这个价格我很乐意接受"],
     "budget_fit": ["远超我的预算", "略超我的预算", "在我的预算之内", "低于我的预算预期", "远低于我的预算预期"],
@@ -134,7 +155,14 @@ AGREEMENT_SETS: Dict[str, List[str]] = {
 SCALES: Dict[str, Dict[str, Any]] = {
     "purchase_intent": {"label": "1=肯定不会买，5=肯定会买", "sets": PURCHASE_INTENT_SETS},
     "appeal": {"label": "1=完全没有吸引力，5=非常有吸引力", "sets": APPEAL_SETS},
-    "pricing": {"label": "1=贵得无法接受，5=非常划算", "sets": PRICING_SETS},
+    "pricing": {"label": "1=完全不能接受，5=完全能接受",
+                "sets": PRICING_SETS,
+                # 内容变了，id 必须跟着变：否则老档案（v1）与新档案（v2）共用
+                # 一个 id，study check 会把两把尺子当成同一把。
+                "anchor_set_id": "builtin-pricing-v2"},
+    "pricing-v1": {"label": "1=贵得无法接受，5=非常划算（已弃用，仅用于复现旧档案）",
+                   "sets": PRICING_V1_SETS,
+                   "anchor_set_id": "builtin-pricing-v1"},
     "relevance": {"label": "1=完全不相关，5=极其相关", "sets": RELEVANCE_SETS},
     "attitude": {"label": "1=完全负面/反对，5=完全正面/支持", "sets": ATTITUDE_SETS},
     "trust": {"label": "1=完全不信，5=完全相信", "sets": TRUST_SETS},
@@ -178,17 +206,40 @@ FALLBACK_LEXICONS: Dict[str, Dict[str, List[str]]] = {
 # Input loading
 # --------------------------------------------------------------------------
 
-def load_reference_sets(scale: str, custom_path: Optional[str]) -> Tuple[Dict[str, List[str]], str]:
+def anchor_digest(sets: Any) -> str:
+    """Content hash of the ruler: whitespace/indent insensitive, one word breaks it.
+
+    Hashing the raw file bytes would also change when someone only re-indents the
+    JSON, and `study check` would then report "锚定集不一致" for two identical
+    rulers — a confusing message about a non-problem. Hash the parsed content.
+    """
+    return hashlib.sha256(
+        json.dumps(sets, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def load_reference_sets(scale: str, custom_path: Optional[str]) -> Tuple[Dict[str, List[str]], str, Dict[str, str]]:
+    """Return (sets, label, anchor_meta).
+
+    anchor_meta carries the thing study check actually needs: a hash of the
+    ruler's *content*. The id is typed by a human at `init` and can be wrong or
+    stale; the hash changes the moment one anchor sentence changes, so a study
+    that mixed two versions of the same id is still caught.
+    """
+    anchor_id = ""
     if scale == "custom":
         if not custom_path:
             raise ValueError("--scale custom requires --custom-anchors")
-        obj = json.loads(Path(custom_path).read_text(encoding="utf-8"))
+        raw = Path(custom_path).read_bytes()
+        obj = json.loads(raw.decode("utf-8"))
         sets = obj.get("sets")
         label = obj.get("scale_label", "自定义量表")
+        anchor_id = str(obj.get("anchor_set_id") or Path(custom_path).stem)
     else:
         cfg = SCALES[scale]
         sets = cfg["sets"]
         label = cfg["label"]
+        anchor_id = str(cfg.get("anchor_set_id") or f"builtin-{scale}")
 
     if not isinstance(sets, dict) or len(sets) < 4:
         raise ValueError("SSR requires at least 4 reference statement sets")
@@ -197,7 +248,7 @@ def load_reference_sets(scale: str, custom_path: Optional[str]) -> Tuple[Dict[st
             raise ValueError(f"reference set '{set_id}' must contain exactly 5 statements")
         if not all(isinstance(s, str) and s.strip() for s in sentences):
             raise ValueError(f"reference set '{set_id}' contains empty statements")
-    return sets, label
+    return sets, label, {"anchor_set_id": anchor_id, "anchor_sha256": anchor_digest(sets)}
 
 
 def normalize_response(item: Any, idx: int) -> Tuple[str, Dict[str, Any]]:
@@ -659,7 +710,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        reference_sets, label = load_reference_sets(args.scale, args.custom_anchors)
+        reference_sets, label, anchor_meta = load_reference_sets(args.scale, args.custom_anchors)
     except FileNotFoundError:
         raise SystemExit(f"anchor file not found: {args.custom_anchors}")
     except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
@@ -687,6 +738,7 @@ def main() -> int:
     if not result.get("is_true_ssr", False) and args.strict:
         raise SystemExit("STRICT: no true SSR backend available. " + " | ".join(trace))
     result["backend_trace"] = trace
+    result.update(anchor_meta)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -699,6 +751,8 @@ def main() -> int:
         "embedding_model": result["embedding_model"],
         "n_reference_sets": result.get("n_reference_sets", 0),
         "scale": result["scale"],
+        "anchor_set_id": result.get("anchor_set_id", ""),
+        "anchor_sha256": result.get("anchor_sha256", ""),
         "n_responses": result["n_responses"],
         "mean_score": result["mean_score"],
         "warning": result["warning"],

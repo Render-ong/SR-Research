@@ -1,0 +1,36 @@
+{
+  "_README": "真人基准的格式示例，不是数据。provenance.synthetic_example=true 会让 calibrate.py 直接拒绝，所以这个文件永远变不成天花板。要真数据就照这个结构采：concepts 是同一个 id 集合，retest 是同一批概念的第二波（没有重测就删掉这个键，天花板会退化为 assumed）。",
+  "provenance": {
+    "synthetic_example": true,
+    "source": "真人样本来源，例如：2026-11 昆明门窗门店到店客户名单",
+    "method": "采集方式，例如：门店拦访 + 线上问卷，同一批人两周后重测一次",
+    "n_human": 120,
+    "collected_at": "2026-11-20 / 重测 2026-12-04",
+    "reviewed_by": "复核这批数据的人"
+  },
+  "concepts": [
+    {"id": "p900",  "mean": 3.42},
+    {"id": "p1200", "mean": 2.88},
+    {"id": "p1500", "mean": 2.15},
+    {"id": "c_a",   "mean": 3.71},
+    {"id": "c_b",   "mean": 3.05},
+    {"id": "c_c",   "mean": 2.44},
+    {"id": "c_d",   "mean": 4.02},
+    {"id": "c_e",   "mean": 1.93},
+    {"id": "c_f",   "mean": 3.58},
+    {"id": "c_g",   "mean": 2.66}
+  ],
+  "retest": [
+    {"id": "p900",  "mean": 3.35},
+    {"id": "p1200", "mean": 2.95},
+    {"id": "p1500", "mean": 2.08},
+    {"id": "c_a",   "mean": 3.80},
+    {"id": "c_b",   "mean": 2.97},
+    {"id": "c_c",   "mean": 2.51},
+    {"id": "c_d",   "mean": 3.94},
+    {"id": "c_e",   "mean": 2.02},
+    {"id": "c_f",   "mean": 3.49},
+    {"id": "c_g",   "mean": 2.72}
+  ],
+  "_why_retest": "重测不是复测合成结果，而是同一批真人在不同时间点再答一遍：人类自己的排序稳定性就是可达上限，没有它，达成率的分母只能是假设值。"
+}

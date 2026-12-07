@@ -30,6 +30,8 @@ SURVEY_SCRIPT = SCRIPTS / "run_survey.py"
 COLLECT_SCRIPT = SCRIPTS / "collect_interviews.py"
 STORE_SCRIPT = SCRIPTS / "run_store.py"
 VALIDATE_SCRIPT = SCRIPTS / "validate.py"
+COMPARE_SCRIPT = SCRIPTS / "compare_stimuli.py"
+CALIBRATE_SCRIPT = SCRIPTS / "calibrate.py"
 SAMPLE = ROOT / "tests" / "sample_responses.json"
 PERSONAS = TEMPLATES / "personas.csv"
 CONCEPT = TEMPLATES / "concept_card.md"
@@ -65,6 +67,28 @@ def fill_results(results_dir: Path, skeleton: list[dict], text_fn) -> None:
         })
     for pid, obj in payload.items():
         (results_dir / f"{pid}.json").write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+
+def write_disclosure(run_dir: Path, *, scale: str, grade: str = "B",
+                     n_personas: int = 0, anchor_set_id: str = "") -> None:
+    """The two files the v1.4 disclosure gate expects from a NEW archive.
+
+    `init` now stamps disclosure_required=true, so every fixture built through
+    `init` has to disclose. Old archives (no flag) are skipped by the gate.
+    """
+    if grade and not (run_dir / "02_personas" / "personas_meta.json").exists():
+        (run_dir / "02_personas" / "personas_meta.json").write_text(
+            json.dumps({"grade": grade, "basis": "示例人设库"}, ensure_ascii=False),
+            encoding="utf-8")
+    (run_dir / "01_brief" / "disclosure.json").write_text(json.dumps({
+        "synthetic": True,
+        "model": {"name": "test-model", "version": "v-test", "run_at": "2026-12-07"},
+        "persona_source": {"grade": grade or "C", "n_personas": n_personas, "basis": "示例"},
+        "questions_ref": "01_brief/questions.json",
+        "scale": {"name": scale, "anchor_set_id": anchor_set_id},
+        "calibration": {"status": "none", "ref": ""},
+        "reviewer": {"name": "测试复核人", "role": "研究负责人", "reviewed_at": "2026-12-07"},
+    }, ensure_ascii=False), encoding="utf-8")
 
 
 def write_questions_v2(path: Path, items: list | None = None) -> Path:
@@ -405,8 +429,11 @@ class StoreTests(unittest.TestCase):
             self.assertTrue((run_dir / "06_analysis" / "segments.json").exists())
 
             # The report and the whole plan contract are written by the agent.
+            write_disclosure(run_dir, scale="purchase_intent", grade="B", n_personas=8)
             (run_dir / "07_report" / "report.md").write_text(
-                "# 演示报告\n\n## 人设库回流\n\n已回流 6 个验证过的人设到 personas_lib.jsonl。\n",
+                "# 演示报告\n\n## 披露\n\n合成受访者研究，六要素见 01_brief/disclosure.json。\n"
+                "人设来源等级：B（示例人设库）。\n\n"
+                "## 人设库回流\n\n已回流 6 个验证过的人设到 personas_lib.jsonl。\n",
                 encoding="utf-8")
             (run_dir / "06_analysis" / "quality_review.md").write_text(
                 "# 质量抽检\n\n抽样 3 条（≥ max(3, 10%)），全部 ≥3 分，无排除。\n\n"
@@ -916,11 +943,18 @@ class RestorationTests(unittest.TestCase):
             proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir), "--bootstrap", "400")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             summary = json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
-            overall = summary["bootstrap"]
-            lo, hi = overall["ci95"]
-            self.assertLessEqual(lo, overall["mean"], "CI must contain the point estimate")
-            self.assertLessEqual(overall["mean"], hi)
-            # fallback 评分可能给全部回答同一分，此时区间退化为单点，属正常。
+            unc = summary["uncertainty"]
+            # legacy 视图只镜像 ci95，不带 ci_method；判定要看 uncertainty
+            self.assertEqual(summary["bootstrap"]["ci95"], unc["ci95"])
+            if unc["ci95"] is None:
+                # fallback 常给全部回答同一分 → 簇间方差为 0。宽度 0 的区间和
+                # mdd=0 都是假精度，所以两者都不给，而不是"退化成单点很正常"。
+                self.assertEqual(unc["ci_method"], "no_ci")
+                self.assertIsNone(unc["mdd"], "零方差时 mdd=0 会让任何极差都可检出")
+            else:
+                lo, hi = unc["ci95"]
+                self.assertLessEqual(lo, unc["mean"], "CI must contain the point estimate")
+                self.assertLessEqual(unc["mean"], hi)
             first_dim = next(iter(summary["segments"]))
             group = summary["segments"][first_dim][0]
             self.assertIn("ci95", group, "per-group CI is reported alongside the mean")
@@ -990,8 +1024,10 @@ class RestorationTests(unittest.TestCase):
                             "a report without the reflow declaration must be blocked")
 
             # 补上回流声明后通过
+            write_disclosure(run_dir, scale="purchase_intent", grade="B", n_personas=8)
             (run_dir / "07_report" / "report.md").write_text(
-                "# 报告\n\n## 人设库回流\n\n未回流：本次为快速模式，人设无复用价值。\n",
+                "# 报告\n\n## 披露\n\n合成受访者研究。\n人设来源等级：B。\n\n"
+                "## 人设库回流\n\n未回流：本次为快速模式，人设无复用价值。\n",
                 encoding="utf-8")
             proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
                        "--allow-fallback")
@@ -1083,6 +1119,20 @@ class HardeningTests(unittest.TestCase):
         if proc.returncode != 0:
             raise AssertionError(proc.stderr)
         shutil.copy2(PERSONAS, run_dir / "02_personas" / "personas.csv")
+        n_personas = max(0, len(
+            (run_dir / "02_personas" / "personas.csv").read_text(encoding="utf-8").splitlines()) - 1)
+        (run_dir / "02_personas" / "personas_meta.json").write_text(
+            json.dumps({"grade": "B", "basis": "示例人设库，按常见户型与收入带构造"},
+                       ensure_ascii=False), encoding="utf-8")
+        (run_dir / "01_brief" / "disclosure.json").write_text(json.dumps({
+            "synthetic": True,
+            "model": {"name": "test-model", "version": "v-test", "run_at": "2026-12-07"},
+            "persona_source": {"grade": "B", "n_personas": n_personas, "basis": "示例人设库"},
+            "questions_ref": "01_brief/questions.json",
+            "scale": {"name": "purchase_intent", "anchor_set_id": ""},
+            "calibration": {"status": "none", "ref": ""},
+            "reviewer": {"name": "测试复核人", "role": "研究负责人", "reviewed_at": "2026-12-07"},
+        }, ensure_ascii=False), encoding="utf-8")
         brief = run_dir / "01_brief"
         (brief / "brief.md").write_text("# 简报\n", encoding="utf-8")
         (brief / "plan.json").write_text(
@@ -1119,7 +1169,9 @@ class HardeningTests(unittest.TestCase):
             "| p002#1 | 4 | 3 | 4 | 3 | 4 |\n"
             "| p003#1 | 3 | 4 | 3 | 3 | 4 |\n", encoding="utf-8")
         (run_dir / "07_report" / "report.md").write_text(
-            "# 报告\n\n## 人设库回流\n\n未回流：本次为测试档案。\n", encoding="utf-8")
+            "# 报告\n\n## 披露\n\n合成受访者研究，六要素见 01_brief/disclosure.json。\n"
+            "人设来源等级：B（示例人设库）。\n\n## 人设库回流\n\n未回流：本次为测试档案。\n",
+            encoding="utf-8")
         return run_dir
 
     def test_bootstrap_is_clamped_and_validated(self) -> None:
@@ -1935,6 +1987,1058 @@ class QuestionGateAliasTests(unittest.TestCase):
                              "q1 and Q1 are the same slot for collect_interviews")
             self.assertEqual(brief["by_code"].get("unknown_criterion"), 1)
             self.assertEqual(brief["n_errors"], 0, "both are warnings, not blockers")
+
+
+class StudyAndUncertaintyTests(unittest.TestCase):
+    """v1.3: 统计单位退到人设、study 层、校准层、分诊与锚定体检。"""
+
+    def _personas(self, path: Path, n: int, archetypes=("A", "B")) -> Path:
+        rows = ["id,archetype,age,income,role,budget,location"]
+        for i in range(1, n + 1):
+            rows.append(f"p{i:03d},{archetypes[(i - 1) % len(archetypes)]},"
+                        f"{28 + i % 30},10-20万,业主,3000-6000,昆明")
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return path
+
+    def _scores(self, personas: dict, scale: str = "pricing") -> dict:
+        rows = [{"score": v, "meta": {"persona": {"id": pid}}}
+                for pid, vals in personas.items() for v in vals]
+        total = sum(r["score"] for r in rows)
+        return {"backend": "fallback", "is_true_ssr": False, "ssr_engine": "none",
+                "scale": scale, "likert": [1, 2, 3, 4, 5],
+                "n_responses": len(rows), "mean_score": round(total / len(rows), 4),
+                "survey_pmf": [0.2] * 5, "responses": rows}
+
+    def _run(self, run_dir: Path, personas_csv: Path, questions: Path, scores: dict,
+             anchor_set_id: str = "") -> None:
+        for sub in ("00_meta", "01_brief", "02_personas", "05_scores"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(personas_csv, run_dir / "02_personas" / "personas.csv")
+        shutil.copy2(questions, run_dir / "01_brief" / "questions.json")
+        meta = {"run_id": run_dir.name, "scale": scores["scale"]}
+        if anchor_set_id:
+            meta["anchor_set_id"] = anchor_set_id
+        (run_dir / "00_meta" / "run.json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "05_scores" / "scores.json").write_text(
+            json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+
+    def _questions(self, path: Path) -> Path:
+        path.write_text(json.dumps({"questions": [{"qid": "q1", "text": "你怎么看这个报价？"}]},
+                                   ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_cluster_bootstrap_widens_ci_and_reports_n_eff(self) -> None:
+        """按回答重抽的区间必然偏窄；按人设整簇重抽必须更宽，并给出 n_eff。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 10)
+            questions = self._questions(t / "questions.json")
+            # 人设之间差得远、同一人设内几乎不动 → ρ 很高，整簇重抽的区间必然更宽
+            scores_by_persona = {
+                f"p{i:03d}": [1.0 + (i - 1) * 0.4 + d for d in (-0.05, 0.0, 0.05)]
+                for i in range(1, 11)
+            }
+            run_dir = t / "run"
+            self._run(run_dir, personas, questions, self._scores(scores_by_persona))
+
+            proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+            unc = summary["uncertainty"]
+            self.assertEqual(unc["unit"], "persona")
+            self.assertEqual(unc["n"], 30)
+            self.assertEqual(unc["n_clusters"], 10)
+            self.assertEqual(unc["rho_source"], "estimated",
+                             "m=3 且 k>=5 时必须按数据估 ρ，而不是用假设值")
+            self.assertGreater(unc["deff"], 1.5)
+            self.assertLess(unc["n_eff"], 30, "有效样本量必须小于调用次数")
+            self.assertGreater(unc["rho"], 0.5)
+            self.assertEqual(unc["coverage"]["model"], "not_covered")
+
+            values = [v for vals in scores_by_persona.values() for v in vals]
+            answer_width = self._answer_level_width(values)
+            cluster_width = unc["ci95"][1] - unc["ci95"][0]
+            self.assertGreater(cluster_width, answer_width,
+                               "整簇重抽的区间必须比按回答重抽更宽，否则这一层没修好")
+
+    @staticmethod
+    def _answer_level_width(values: list[float], n_boot: int = 2000) -> float:
+        import random
+        rng = random.Random(20261127)
+        n = len(values)
+        means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n
+                       for _ in range(n_boot))
+        return means[int(0.975 * (n_boot - 1))] - means[int(0.025 * (n_boot - 1))]
+
+    def test_segment_small_sample_counts_personas_not_answers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 20)
+            questions = self._questions(t / "questions.json")
+            scores_by_persona = {f"p{i:03d}": [3.0, 3.2] for i in range(1, 21)}
+            run_dir = t / "run"
+            self._run(run_dir, personas, questions, self._scores(scores_by_persona))
+
+            proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir), "--dims", "archetype")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+            group = summary["segments"]["archetype"][0]
+            self.assertEqual(group["n"], 20)
+            self.assertEqual(group["n_personas"], 10)
+            self.assertTrue(group["small_sample"],
+                            "10 个独立人设不够 30，旧实现按 20 条回答会误判为够用")
+            self.assertTrue(any("独立人设" in w for w in summary["warnings"]))
+
+    def test_study_check_blocks_an_edited_persona_and_a_missing_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 12)
+            questions = self._questions(t / "questions.json")
+            study = t / "study"
+            stimuli = []
+            for sid in ("p900", "p1200"):
+                run_dir = study / "runs" / sid
+                self._run(run_dir, personas, questions,
+                          self._scores({f"p{i:03d}": [3.0, 3.1] for i in range(1, 13)}))
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # 改一个人的年龄：行数不变，但已经不是同一批人了
+            run_dir = study / "runs" / "p1200"
+            csv_path = run_dir / "02_personas" / "personas.csv"
+            csv_path.write_text(csv_path.read_text(encoding="utf-8").replace(",31,", ",45,"),
+                                encoding="utf-8")
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("人设库不一致", proc.stdout)
+
+            # 补回人设，但少一个 run 目录
+            shutil.copy2(personas, csv_path)
+            shutil.rmtree(run_dir)
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("run 目录不存在", proc.stdout)
+
+    def test_study_check_blocks_a_mixed_anchor_set(self) -> None:
+        """同一 study 里一档用 pricing-v2、一档用 pricing，量表尺子换了，不许合并统计。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 12)
+            questions = self._questions(t / "questions.json")
+            study = t / "study"
+            stimuli = []
+            for sid, anchor in (("p900", "pricing-v2"), ("p1200", "pricing-v2")):
+                run_dir = study / "runs" / sid
+                self._run(run_dir, personas, questions,
+                          self._scores({f"p{i:03d}": [3.0, 3.1] for i in range(1, 13)}),
+                          anchor_set_id=anchor)
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            checked = json.loads((study / "08_compare" / "study_check.json").read_text(encoding="utf-8"))
+            self.assertEqual(checked["shared"]["anchor_set_id"], "pricing-v2",
+                             "锚定集必须从实跑回填进 study.json，否则没人知道这次比的是什么尺子")
+
+            # 换掉其中一档的锚定集
+            meta_path = study / "runs" / "p1200" / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["anchor_set_id"] = "pricing"
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("锚定集不一致", proc.stdout)
+
+    def _study(self, t: Path, means: dict[str, float], n_personas: int = 30,
+               m: int = 2, noise: float = 0.1) -> Path:
+        personas = self._personas(t / "personas.csv", n_personas)
+        questions = self._questions(t / "questions.json")
+        study = t / "study"
+        stimuli = []
+        for sid, mean in means.items():
+            # 组内抖动 noise（= 每个回答的 SD），组间按给定均值区分
+            scores_by_persona = {
+                f"p{i:03d}": [mean - noise, mean + noise] if m == 2 else [mean] * m
+                for i in range(1, n_personas + 1)
+            }
+            run_dir = study / "runs" / sid
+            self._run(run_dir, personas, questions, self._scores(scores_by_persona))
+            stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+        (study / "study.json").write_text(json.dumps(
+            {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+            encoding="utf-8")
+        return study
+
+    def test_compare_stimuli_refuses_to_rank_a_tiny_spread(self) -> None:
+        """10 档那次事故的复刻：极差 0.1 分、组内 SD 0.8，必须判「本次无法区分」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            study = self._study(t, {"p900": 3.40, "p1200": 3.50, "p1500": 3.45}, noise=0.4)
+            proc = run(COMPARE_SCRIPT, "--study-dir", str(study))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cmp = json.loads((study / "08_compare" / "compare.json").read_text(encoding="utf-8"))
+            self.assertEqual(cmp["gate"]["status"], "no_ranking")
+            self.assertEqual(cmp["gate"]["verdict"], "禁止排名")
+            self.assertFalse(cmp["spread"]["distinguishable"])
+            self.assertLessEqual(cmp["spread"]["max_minus_min"], cmp["spread"]["threshold_mdd"])
+            self.assertEqual(cmp["unit"], "persona")
+            for stat in cmp["stimuli"]:
+                self.assertLess(stat["n_eff"], stat["n_responses"],
+                                "n_eff 必须小于调用次数，不许把调用次数当样本量")
+
+    def test_compare_stimuli_rankable_when_separation_is_real(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            study = self._study(t, {"lo": 2.0, "mid": 3.5, "hi": 5.0})
+            proc = run(COMPARE_SCRIPT, "--study-dir", str(study))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cmp = json.loads((study / "08_compare" / "compare.json").read_text(encoding="utf-8"))
+            self.assertEqual(cmp["gate"]["status"], "rankable")
+            self.assertEqual(cmp["gate"]["verdict"], "可排名")
+            self.assertEqual(cmp["rank_stability"]["p_rank1"]["hi"], 1.0)
+            self.assertEqual(cmp["stimuli"][0]["id"], "hi")
+
+    def test_calibrate_assumed_ceiling_is_labelled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            study = self._study(t, {f"c{i}": 1.0 + i * 0.5 for i in range(1, 7)})
+            proc = run(COMPARE_SCRIPT, "--study-dir", str(study))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            real = t / "real.json"
+            # 真人排序与合成排序一致，但没有重测波次
+            real.write_text(json.dumps({"source": "历史问卷", "concepts": [
+                {"id": f"c{i}", "mean": 1.0 + i * 0.3} for i in range(1, 7)]},
+                ensure_ascii=False), encoding="utf-8")
+            out = t / "calibration.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(study / "08_compare" / "compare.json"),
+                       "--real", str(real), "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(cal["ceiling"]["source"], "assumed_0.85")
+            self.assertEqual(cal["calibration_status"], "assumed")
+            self.assertAlmostEqual(cal["metrics"]["spearman_rho"], 1.0, places=3)
+            self.assertAlmostEqual(cal["metrics"]["attainment"], round(1 / 0.85, 4), places=3)
+            self.assertFalse(cal["holdout"]["done"])
+            self.assertIn("未做真人校准", cal["must_state_in_report"][0])
+
+    def test_calibrate_says_uncalibrated_when_concepts_are_too_few(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            study = self._study(t, {"a": 2.0, "b": 3.0, "c": 4.0})
+            run(COMPARE_SCRIPT, "--study-dir", str(study))
+            real = t / "real.json"
+            real.write_text(json.dumps({"concepts": [
+                {"id": "a", "mean": 3.5}, {"id": "b", "mean": 3.0}, {"id": "c", "mean": 2.5}]},
+                ensure_ascii=False), encoding="utf-8")
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(study / "08_compare" / "compare.json"),
+                       "--real", str(real), "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(cal["gate"]["status"], "未校准")
+            self.assertFalse(cal["completeness"]["complete"])
+
+    def test_compare_gate_blocks_a_different_persona_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            first = self._personas(t / "p1.csv", 12)
+            second = self._personas(t / "p2.csv", 12)
+            second.write_text(second.read_text(encoding="utf-8").replace(",29,", ",41,"),
+                              encoding="utf-8")
+            a, b = t / "a.json", t / "b.json"
+            for path in (a, b):
+                path.write_text(json.dumps({
+                    "scale": "pricing", "is_true_ssr": False, "embedding_model": "x",
+                    "responses": [{"score": 3, "meta": {"persona": {"id": "p001"}}}]},
+                    ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "compare", "--scores", str(a), str(b),
+                       "--personas", str(first), str(second), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stdout)["by_code"].get("personas_mismatch"), 1,
+                             "改了人设的两个版本不能比较，stdout 只给判定码，细节在 report 里")
+
+    def test_triage_blocks_a_structural_veto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good = t / "good.json"
+            good.write_text(json.dumps({"questions": [
+                {"qid": "q1", "text": "看到报价第一反应？", "simulatability": "可模拟",
+                 "evidence": "价格接受度有大量同义表达。"},
+                {"qid": "q2", "text": "去年为什么选那家？", "simulatability": "结构性禁区",
+                 "veto": ["V1_真实经历"], "evidence": "需要真实经历。"},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "triage", "--questions", str(good), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            brief = json.loads(proc.stdout)
+            self.assertEqual(brief["by_code"].get("structural_veto"), 1)
+            self.assertEqual(brief["coverage"]["to_human"], ["q2"])
+
+            bad = t / "bad.json"
+            bad.write_text(json.dumps({"questions": [{"qid": "q1", "text": "你怎么看？"}]},
+                                      ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "triage", "--questions", str(bad))
+            self.assertEqual(json.loads(proc.stdout)["by_code"].get("simulatability_missing"), 1)
+
+    def test_anchor_lint_catches_price_words_in_the_ruler(self) -> None:
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import score_ssr
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            v1 = t / "v1.json"
+            # 旧尺子（PRICING_V1_SETS）自己必须被闸门拦住——这正是它被换掉的原因
+            v1.write_text(json.dumps({"scale_label": "v1", "sets": score_ssr.PRICING_V1_SETS},
+                                     ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(v1), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("anchor_mentions_measured",
+                          json.loads(proc.stdout)["by_code"])
+
+            v2 = TEMPLATES / "anchors" / "pricing-v2.json"
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(v2), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["n_errors"], 0)
+            # 默认尺子与模板必须同款：模板过、默认不过，说明两条路又分叉了
+            self.assertEqual(score_ssr.SCALES["pricing"]["sets"],
+                             json.loads(v2.read_text(encoding="utf-8"))["sets"])
+
+
+class DisclosureGradeAndBaselineTests(unittest.TestCase):
+    """披露六要素 + 具名复核人、人设来源 A/B/C、真人基准可不可伪造。"""
+
+    PERSONAS = ["id,archetype,age,income,role",
+                "p001,A,32,10-20万,业主", "p002,A,38,15-30万,业主",
+                "p003,B,45,20-30万,设计师", "p004,B,51,30万以上,业主"]
+
+    def _archive(self, t: Path, *, disclosure: Optional[dict] = None,
+                 grade: Optional[str] = "C", report: str = "") -> Path:
+        run_dir = t / "run"
+        for sub in ("00_meta", "01_brief", "02_personas", "04_interviews",
+                    "05_scores", "06_analysis", "07_report"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        (run_dir / "00_meta" / "run.json").write_text(json.dumps({
+            "run_id": "r1", "scale": "pricing", "anchor_set_id": "pricing-v2",
+            "disclosure_required": True}, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "01_brief" / "brief.md").write_text("# 简报\n", encoding="utf-8")
+        (run_dir / "01_brief" / "plan.json").write_text(
+            json.dumps({"decision": {"question": "要不要买？"}}, ensure_ascii=False),
+            encoding="utf-8")
+        (run_dir / "01_brief" / "plan_check.json").write_text(
+            '{"status":"ok","n_errors":0}', encoding="utf-8")
+        (run_dir / "01_brief" / "questions.json").write_text(
+            json.dumps({"questions": [{"qid": "q1", "text": "看到报价怎么想？"}]},
+                       ensure_ascii=False), encoding="utf-8")
+        (run_dir / "02_personas" / "personas.csv").write_text(
+            "\n".join(self.PERSONAS) + "\n", encoding="utf-8")
+        if grade is not None:
+            (run_dir / "02_personas" / "personas_meta.json").write_text(
+                json.dumps({"grade": grade, "basis": "纯合成"}, ensure_ascii=False),
+                encoding="utf-8")
+        (run_dir / "04_interviews" / "responses.json").write_text(json.dumps([
+            {"persona_id": f"p00{i}", "response": "这个价我得掂量一下，先问问家里人。"}
+            for i in range(1, 5)], ensure_ascii=False), encoding="utf-8")
+        (run_dir / "04_interviews" / "audit.json").write_text(
+            '{"status":"ok","n_filled":4}', encoding="utf-8")
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "pricing",
+            "embedding_model": "bge-small-zh", "likert": [1, 2, 3, 4, 5],
+            "n_responses": 4, "mean_score": 3.0, "survey_pmf": [0.1, 0.2, 0.4, 0.2, 0.1],
+            "responses": [{"score": s, "meta": {"persona": {"id": f"p00{i}"}}}
+                          for i, s in enumerate([2.0, 3.0, 3.4, 3.6], start=1)]},
+            ensure_ascii=False), encoding="utf-8")
+        (run_dir / "05_scores" / "summary.json").write_text('{"overall":{}}', encoding="utf-8")
+        (run_dir / "06_analysis" / "quality_review.md").write_text(
+            "# 质量抽检\n\n| 条目 | 像不像 | 算账 | 判据 | 核实 | 分 |\n|---|---|---|---|---|---|\n"
+            "| p001#1 | 4 | 4 | 4 | 4 | 4 |\n| p002#1 | 4 | 3 | 4 | 3 | 4 |\n"
+            "| p003#1 | 3 | 4 | 3 | 3 | 4 |\n", encoding="utf-8")
+        body = report or (
+            "# 报告\n\n## 披露\n\n合成受访者研究，六要素见 01_brief/disclosure.json。\n"
+            "人设来源等级：C（纯合成）。\n\n## 人设库回流\n\n未回流：本次为测试档案。\n"
+            "这批人设不代表真实人群。\n")
+        (run_dir / "07_report" / "report.md").write_text(body, encoding="utf-8")
+        if disclosure is not None:
+            (run_dir / "01_brief" / "disclosure.json").write_text(
+                json.dumps(disclosure, ensure_ascii=False), encoding="utf-8")
+        return run_dir
+
+    @staticmethod
+    def _full_disclosure() -> dict:
+        return {
+            "synthetic": True,
+            "model": {"name": "claude-sonnet", "version": "2026-11", "run_at": "2026-12-07"},
+            "persona_source": {"grade": "C", "n_personas": 4, "basis": "纯合成"},
+            "questions_ref": "01_brief/questions.json",
+            "scale": {"name": "pricing", "anchor_set_id": "pricing-v2"},
+            "calibration": {"status": "none", "ref": ""},
+            "reviewer": {"name": "张工", "role": "研究负责人", "reviewed_at": "2026-12-07"},
+        }
+
+    def test_disclosure_anchor_id_is_checked_against_what_scoring_actually_used(self) -> None:
+        """run.json 没写 id 时，披露里的锚定集仍要能和实跑值对上账。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            disc = self._full_disclosure()
+            disc["scale"]["anchor_set_id"] = "pricing-v1"
+            run_dir = self._archive(t, disclosure=disc)
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["anchor_set_id"] = ""
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            scores_path = run_dir / "05_scores" / "scores.json"
+            scores = json.loads(scores_path.read_text(encoding="utf-8"))
+            scores["anchor_set_id"] = "builtin-pricing-v2"
+            scores_path.write_text(json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertTrue(any("锚定集" in p and "不符" in p
+                                for p in json.loads(proc.stdout)["problems"]))
+
+    def test_verify_accepts_a_complete_disclosure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t, disclosure=self._full_disclosure())
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["disclosure"]["status"], "checked")
+            self.assertTrue(all(e["present"] for e in result["disclosure"]["elements"].values()))
+            self.assertEqual(result["personas_source"]["grade"], "C")
+
+    def test_verify_blocks_a_placeholder_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            disc = self._full_disclosure()
+            disc["reviewer"]["name"] = "待定"
+            run_dir = self._archive(t, disclosure=disc)
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("复核人" in p or "reviewer" in p
+                                for p in json.loads(proc.stdout)["problems"]))
+
+    def test_verify_blocks_measured_calibration_without_the_file(self) -> None:
+        """没做校准却写 measured，是最贵的一句谎话：92% 那次就是这么来的。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            disc = self._full_disclosure()
+            disc["calibration"] = {"status": "measured", "ref": "09_calibration/calibration.json"}
+            run_dir = self._archive(t, disclosure=disc)
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("09_calibration" in p for p in json.loads(proc.stdout)["problems"]))
+
+    def test_verify_blocks_representativeness_for_grade_c(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(
+                t, disclosure=self._full_disclosure(),
+                report="# 报告\n\n## 披露\n\n合成研究。\n人设来源等级：C。\n\n"
+                       "## 人设库回流\n\n未回流。\n\n样本具有代表性，可外推全市。\n")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            problems = json.loads(proc.stdout)["problems"]
+            self.assertTrue(any("具有代表性" in p for p in problems))
+
+    def test_verify_requires_a_persona_grade_on_new_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t, disclosure=self._full_disclosure(), grade=None)
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("人设来源等级没声明" in p
+                                for p in json.loads(proc.stdout)["problems"]))
+
+    def test_old_archives_are_not_retroactively_blocked(self) -> None:
+        """旧档案 run.json 没有 disclosure_required：不许追溯性判死。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t, grade=None)
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.pop("disclosure_required")
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["disclosure"]["status"], "skipped")
+
+    def test_old_archives_keep_their_soft_claims_and_still_verify(self) -> None:
+        """旧档案已经发布过「具有代表性」：追溯判死会让历史档案无法复核。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(
+                t, grade=None,
+                report="# 报告\n\n## 披露\n\n合成研究。\n\n## 人设库回流\n\n未回流。\n\n"
+                       "样本具有代表性，可外推全市。\n")
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.pop("disclosure_required")
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_analyze_warns_when_persona_grade_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t, grade=None)
+            proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir), "--dims", "archetype")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["personas_source"]["grade"], "unknown")
+            self.assertTrue(any("人设来源等级 unknown" in w for w in summary["warnings"]))
+
+    def test_scores_carry_an_anchor_hash_so_a_study_cannot_mix_two_rulers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            anchors = t / "anchors.json"
+            anchors.write_text(json.dumps({
+                "scale_label": "t", "anchor_set_id": "custom-1",
+                "sets": {f"s{i}": [f"第{i}-{p}档" for p in range(1, 6)] for i in range(1, 5)}},
+                ensure_ascii=False), encoding="utf-8")
+            out = t / "scores.json"
+            proc = run(SCORE_SCRIPT, "--text", "这个价还行吧。", "--out", str(out),
+                       "--scale", "custom", "--custom-anchors", str(anchors),
+                       "--backend", "fallback")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            scores = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(scores["anchor_set_id"], "custom-1")
+            self.assertEqual(len(scores["anchor_sha256"]), 64)
+            # 改一个字，哈希就变——这是 study 能查到"两档用了两把尺子"的原因
+            anchors.write_text(anchors.read_text(encoding="utf-8").replace("第1-3档", "第1-3档 "),
+                               encoding="utf-8")
+            out2 = t / "scores2.json"
+            run(SCORE_SCRIPT, "--text", "这个价还行吧。", "--out", str(out2),
+                "--scale", "custom", "--custom-anchors", str(anchors),
+                "--backend", "fallback")
+            self.assertNotEqual(scores["anchor_sha256"],
+                                json.loads(out2.read_text(encoding="utf-8"))["anchor_sha256"])
+
+    def test_anchor_lint_catches_a_reversed_ladder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            obj = {"scale_label": "reversed", "sets": {
+                f"s{i}": ["我很乐意接受", "我大概能接受", "我说不好", "我不会接受", "我完全不接受"]
+                for i in range(1, 5)}}
+            path = t / "bad.json"
+            path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(path), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stdout)["by_code"].get("anchor_reversed"), 4)
+
+    def test_anchor_lint_flags_a_scrambled_ladder_as_unordered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            obj = {"scale_label": "scrambled", "sets": {
+                "s1": ["我很乐意接受", "我完全不接受", "我说不好", "我大概能接受", "我不会接受"],
+            }}
+            obj["sets"].update({f"s{i}": list(obj["sets"]["s1"]) for i in range(2, 5)})
+            path = t / "bad.json"
+            path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(path), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("anchor_unordered", json.loads(proc.stdout)["by_code"])
+
+    # --- 真人基准：可测，但不可伪造 ---------------------------------------
+
+    def _synthetic_compare(self, t: Path, n: int) -> Path:
+        path = t / "compare.json"
+        path.write_text(json.dumps({"study_id": "s1", "stimuli": [
+            {"id": f"c{i:02d}", "mean": 1.0 + i * 0.3, "rank_point": i}
+            for i in range(1, n + 1)]}, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def _real_baseline(self, t: Path, n: int, *, provenance: bool = True,
+                       retest: bool = True) -> Path:
+        concepts = [{"id": f"c{i:02d}", "mean": 1.1 + i * 0.28} for i in range(1, n + 1)]
+        obj: dict = {"concepts": concepts}
+        if retest:
+            obj["retest"] = [{"id": f"c{i:02d}", "mean": 1.15 + i * 0.26}
+                             for i in range(1, n + 1)]
+        if provenance:
+            obj["provenance"] = {"source": "门店拦访", "method": "到店问卷 + 两周后重测",
+                                 "n_human": 120, "collected_at": "2026-11-20",
+                                 "reviewed_by": "张工"}
+        path = t / "real.json"
+        path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_calibrate_reaches_a_measured_ceiling_with_a_traced_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            synth = self._synthetic_compare(t, 12)
+            real = self._real_baseline(t, 12)
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(synth), "--real", str(real),
+                       "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(cal["ceiling"]["source"], "measured")
+            self.assertEqual(cal["ceiling"]["detail"]["method"], "split_half_spearman_brown")
+            self.assertEqual(cal["calibration_status"], "measured")
+            self.assertTrue(cal["baseline_provenance"]["ok"])
+            self.assertGreater(cal["ceiling"]["value"], 0.0)
+            self.assertLessEqual(cal["ceiling"]["value"], 0.99)
+
+    def test_calibrate_downgrades_when_the_baseline_has_no_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            synth = self._synthetic_compare(t, 12)
+            real = self._real_baseline(t, 12, provenance=False)
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(synth), "--real", str(real),
+                       "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(cal["ceiling"]["source"].startswith("assumed"))
+            self.assertEqual(cal["calibration_status"], "assumed")
+            self.assertTrue(cal["baseline_provenance"]["missing"])
+            self.assertTrue(any("来源信息" in w for w in cal["warnings"]))
+            self.assertTrue(any(m.startswith("provenance.") for m in cal["completeness"]["missing"]))
+
+    def test_calibrate_refuses_the_example_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            synth = self._synthetic_compare(t, 12)
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(synth),
+                       "--real", str(TEMPLATES / "calibration_baseline.example.json"),
+                       "--out", str(t / "cal.json"))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("示例", proc.stderr)
+
+    def test_calibrate_refuses_to_call_attainment_above_one_a_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            synth = self._synthetic_compare(t, 6)
+            real = self._real_baseline(t, 6, retest=False)
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(synth), "--real", str(real),
+                       "--out", str(out), "--assumed-ceiling", "0.5")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertGreater(cal["metrics"]["attainment"], 1.0)
+            self.assertEqual(cal["gate"]["status"], "降级")
+            self.assertIn("> 1", cal["gate"]["reason"])
+
+    def test_calibrate_judges_on_holdout_when_it_has_enough_concepts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            synth = self._synthetic_compare(t, 24)
+            real = self._real_baseline(t, 24)
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic", str(synth), "--real", str(real),
+                       "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(cal["holdout"]["done"])
+            self.assertEqual(cal["gate"]["basis"], "attainment_holdout",
+                             "有留出就必须用留出判，样本内 ρ 只是上界")
+            self.assertIsNotNone(cal["gate"]["in_sample"])
+
+    def test_bootstrap_one_is_raised_instead_of_dropping_the_interval(self) -> None:
+        """--bootstrap 1 曾经让 verify 前的 analyze 直接 TypeError。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t, disclosure=self._full_disclosure())
+            proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir),
+                       "--dims", "archetype", "--bootstrap", "1")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["uncertainty"]["n_boot"], 200)
+            seg = summary["segments"]["archetype"][0]
+            self.assertEqual(seg["n_personas"], 2)
+            self.assertIn(seg["uncertainty"]["ci_method"],
+                          ("bootstrap_t_widened", "bootstrap_percentile"))
+            self.assertIsNotNone(seg["ci95"], "抬到 200 之后区间仍然要有值")
+
+
+class FewClusterIntervalTests(unittest.TestCase):
+    """少簇：重抽造不出簇间信息，区间要么变大，要么不存在。
+
+    k 个簇的重抽均值只落在有限个支撑点上（k=1 只有 1 个、k=2 只有 3 个），
+    所以「整簇重抽修复了 CI」这句话在 k=2 时是错的。这一组测试钉住这个边界。
+    """
+
+    def _run(self, t: Path, archetypes: list[str]) -> Path:
+        run_dir = t / "run"
+        for sub in ("00_meta", "01_brief", "02_personas", "05_scores"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        rows = ["id,archetype,age,income,role,location"]
+        for i, arch in enumerate(archetypes, start=1):
+            rows.append(f"p{i:03d},{arch},{30 + i},10-20万,业主,昆明")
+        (run_dir / "02_personas" / "personas.csv").write_text(
+            "\n".join(rows) + "\n", encoding="utf-8")
+        (run_dir / "01_brief" / "questions.json").write_text(
+            json.dumps({"questions": [{"qid": "q1", "text": "你怎么看这个报价？"}]},
+                       ensure_ascii=False), encoding="utf-8")
+        (run_dir / "00_meta" / "run.json").write_text(
+            json.dumps({"run_id": "r", "scale": "pricing"}, ensure_ascii=False),
+            encoding="utf-8")
+        n = len(archetypes)
+        responses = [{"score": round(min(2.0 + i * 0.3, 4.9), 2),
+                      "meta": {"persona": {"id": f"p{i:03d}"}}}
+                     for i in range(1, n + 1)]
+        scores = {
+            "backend": "local", "is_true_ssr": True, "ssr_engine": "embedding",
+            "scale": "pricing", "likert": [1, 2, 3, 4, 5], "n_responses": n,
+            "mean_score": round(sum(r["score"] for r in responses) / n, 4),
+            "survey_pmf": [0.2] * 5, "responses": responses,
+        }
+        (run_dir / "05_scores" / "scores.json").write_text(
+            json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+        return run_dir
+
+    def _analyze(self, run_dir: Path) -> dict:
+        proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir),
+                   "--dims", "archetype", "--bootstrap", "200")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+
+    def test_single_persona_group_gets_no_interval_instead_of_a_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            summary = self._analyze(self._run(t, ["A", "A", "A", "B"]))
+            groups = {g["group"]: g for g in summary["segments"]["archetype"]}
+            lone = groups["B"]
+            self.assertEqual(lone["n_personas"], 1)
+            self.assertIsNone(lone["ci95"],
+                              "一个人设的组没有簇间变异，只能不给区间，不能给 [m,m]")
+            self.assertEqual(lone["uncertainty"]["ci_method"], "no_ci")
+            self.assertEqual(lone["uncertainty"]["ci_reason"], "single_cluster")
+            self.assertIn("1 个簇", lone["uncertainty"]["note"])
+            self.assertTrue(any("只有 1 个独立人设" in w for w in summary["warnings"]))
+
+    def test_two_to_nine_clusters_are_widened_by_the_t_critical_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            summary = self._analyze(self._run(t, ["A", "B"] * 4))  # 8 个独立人设
+            unc = summary["uncertainty"]
+            self.assertEqual(unc["n_clusters"], 8)
+            self.assertEqual(unc["ci_method"], "bootstrap_t_widened")
+            self.assertGreater(unc["mdd_z"], 1.96,
+                               "少簇时关键值必须是 t 而不是 z，mdd 也要跟着放大")
+            self.assertAlmostEqual(unc["mdd_z"], 2.365, places=3)
+            raw = unc["ci95_boot_only"]
+            wide = unc["ci95"]
+            self.assertGreaterEqual(wide[1] - wide[0], raw[1] - raw[0],
+                                    "放大后的区间不能比原始分位区间更窄")
+            self.assertGreaterEqual(wide[0], 1.0, "区间必须留在 1-5 量表内")
+            self.assertLessEqual(wide[1], 5.0)
+            self.assertTrue(any("放大" in w for w in summary["warnings"]))
+
+    def test_ten_or_more_clusters_use_the_plain_percentile_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            summary = self._analyze(self._run(t, ["A", "B"] * 6))  # 12 个独立人设
+            unc = summary["uncertainty"]
+            self.assertEqual(unc["n_clusters"], 12)
+            self.assertEqual(unc["ci_method"], "bootstrap_percentile")
+            self.assertEqual(unc["mdd_z"], 1.96)
+            self.assertEqual(unc["ci95"], unc["ci95_boot_only"])
+            self.assertFalse(unc["ci_clamped"])
+
+    def test_identical_scores_give_no_interval_and_no_mdd(self) -> None:
+        """12 人设分数全相同：宽度 0 的区间和 mdd=0 都是假精度，不是"高度一致"。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run(t, ["A", "B"] * 6)  # 12 个独立人设
+            path = run_dir / "05_scores" / "scores.json"
+            scores = json.loads(path.read_text(encoding="utf-8"))
+            for row in scores["responses"]:
+                row["score"] = 3.0
+            scores["mean_score"] = 3.0
+            path.write_text(json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+
+            summary = self._analyze(run_dir)
+            unc = summary["uncertainty"]
+            self.assertEqual(unc["n_clusters"], 12)
+            self.assertEqual(unc["ci_method"], "no_ci")
+            self.assertEqual(unc["ci_reason"], "zero_variance")
+            self.assertIsNone(unc["ci95"], "零方差给出的 [3,3] 会被读成零误差")
+            self.assertIsNone(unc["mdd"], "mdd=0 等于宣称任何极差都可检出")
+            self.assertTrue(any("完全相同" in w for w in summary["warnings"]))
+            seg = summary["segments"]["archetype"][0]
+            self.assertIsNone(seg["ci95"])
+            self.assertEqual(seg["ci_method"], "no_ci", "分组层也要看得出为什么没有区间")
+
+    def test_joint_group_contributes_one_cluster_and_so_has_no_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run(t, ["A", "A", "B", "B"])
+            scores_path = run_dir / "05_scores" / "scores.json"
+            scores = json.loads(scores_path.read_text(encoding="utf-8"))
+            scores["responses"].append({
+                "score": 3.0,
+                "meta": {"persona": {"id": "J1", "members": ["p001", "p002"]}},
+            })
+            scores["n_responses"] = len(scores["responses"])
+            scores_path.write_text(json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+
+            summary = self._analyze(run_dir)
+            joint = summary["joint_groups"][0]
+            self.assertEqual(joint["id"], "J1")
+            self.assertIsNone(joint["ci95"])
+            self.assertEqual(joint["uncertainty"]["ci_method"], "no_ci")
+
+
+class ReviewScopeFixTests(unittest.TestCase):
+    """本轮审查发现的边界：空方案、只有排序的基准、内置尺子、中点措辞。
+
+    共同点都是「代码说支持、实际走不通」——文档里写着能用的路径，一跑就
+    崩或者报错，比没有这条路径更糟：读者会以为错在自己。
+    """
+
+    def _personas(self, path: Path, n: int) -> Path:
+        rows = ["id,archetype,age,income,role,location"]
+        for i in range(1, n + 1):
+            rows.append(f"p{i:03d},A,{30 + i % 20},10-20万,业主,昆明")
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return path
+
+    def _run(self, run_dir: Path, personas: Path, scores_by_persona: dict,
+             anchor_sha256: str = "a" * 64) -> Path:
+        for sub in ("00_meta", "01_brief", "02_personas", "05_scores"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(personas, run_dir / "02_personas" / "personas.csv")
+        (run_dir / "01_brief" / "questions.json").write_text(
+            json.dumps({"questions": [{"qid": "q1", "text": "你怎么看这个报价？"}]},
+                       ensure_ascii=False), encoding="utf-8")
+        (run_dir / "00_meta" / "run.json").write_text(json.dumps({
+            "run_id": run_dir.name, "scale": "pricing"}, ensure_ascii=False),
+            encoding="utf-8")
+        rows = [{"score": v, "meta": {"persona": {"id": pid}}}
+                for pid, vals in scores_by_persona.items() for v in vals]
+        body = {
+            "backend": "local", "is_true_ssr": True, "scale": "pricing",
+            "likert": [1, 2, 3, 4, 5], "n_responses": len(rows),
+            "mean_score": round(sum(r["score"] for r in rows) / len(rows), 4) if rows else 0.0,
+            "survey_pmf": [0.2] * 5, "responses": rows,
+        }
+        if anchor_sha256:
+            body["anchor_sha256"] = anchor_sha256
+        (run_dir / "05_scores" / "scores.json").write_text(
+            json.dumps(body, ensure_ascii=False), encoding="utf-8")
+        return run_dir
+
+    def test_compare_stimuli_blocks_an_empty_stimulus_instead_of_crashing(self) -> None:
+        """没有回答的方案会让整簇重抽返回 None；不能拿它去索引 ci95。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 6)
+            study = t / "study"
+            stimuli = []
+            for i, sid in enumerate(["c1", "c2", "c3"]):
+                mean = 2.0 + i
+                self._run(study / "runs" / sid, personas,
+                          {f"p{j:03d}": [mean - 0.05, mean + 0.05] for j in range(1, 7)})
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            # 第四个方案评了分，但一条回答都没有（收集中断的典型残档）
+            self._run(study / "runs" / "empty", personas, {})
+            stimuli.append({"id": "empty", "run_dir": "runs/empty"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+
+            proc = run(COMPARE_SCRIPT, "--study-dir", str(study))
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("responses 为空", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_check_study_blocks_one_unhashed_run_among_hashed_ones(self) -> None:
+        """缺哈希的那一档无法证明用的是同一把尺子，不许混进来算排名。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 6)
+            study = t / "study"
+            stimuli = []
+            for i, sid in enumerate(["c1", "c2"]):
+                mean = 2.0 + i
+                self._run(study / "runs" / sid, personas,
+                          {f"p{j:03d}": [mean - 0.05, mean + 0.05] for j in range(1, 7)},
+                          # 第二档模拟旧版评分：没有能力写哈希
+                          anchor_sha256="" if sid == "c2" else "a" * 64)
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("缺锚定集哈希", proc.stdout)
+
+    def test_study_check_falls_back_to_the_anchor_id_the_scoring_actually_used(self) -> None:
+        """run.json 没写 anchor_set_id 时，实跑值必须被看见，而不是当成空。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 6)
+            study = t / "study"
+            stimuli = []
+            for i, sid in enumerate(["c1", "c2"]):
+                mean = 2.0 + i
+                run_dir = self._run(study / "runs" / sid, personas,
+                                    {f"p{j:03d}": [mean - 0.05, mean + 0.05]
+                                     for j in range(1, 7)})
+                scores_path = run_dir / "05_scores" / "scores.json"
+                scores = json.loads(scores_path.read_text(encoding="utf-8"))
+                scores["anchor_set_id"] = "builtin-pricing-v2"
+                scores_path.write_text(json.dumps(scores, ensure_ascii=False), encoding="utf-8")
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+
+            proc = run(STORE_SCRIPT, "study", "check", "--study-dir", str(study))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            checked = json.loads((study / "08_compare" / "study_check.json")
+                                 .read_text(encoding="utf-8"))
+            self.assertEqual(checked["status"], "ok")
+            self.assertEqual(checked["shared"]["anchor_set_id"], "builtin-pricing-v2")
+
+    def test_calibrate_accepts_a_rank_only_human_baseline(self) -> None:
+        """真人基准只给排序（{id, rank}）也是合法格式，走不通就是 bug。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 6)
+            study = t / "study"
+            stimuli = []
+            for i, sid in enumerate([f"c{i}" for i in range(1, 7)]):
+                mean = 1.0 + i * 0.5
+                self._run(study / "runs" / sid, personas,
+                          {f"p{j:03d}": [mean - 0.05, mean + 0.05] for j in range(1, 7)})
+                stimuli.append({"id": sid, "run_dir": f"runs/{sid}"})
+            (study / "study.json").write_text(json.dumps(
+                {"study_id": "s1", "shared": {}, "stimuli": stimuli}, ensure_ascii=False),
+                encoding="utf-8")
+            self.assertEqual(run(COMPARE_SCRIPT, "--study-dir", str(study)).returncode, 0)
+
+            real = t / "real.json"
+            real.write_text(json.dumps({
+                "source": "门店随访", "concepts": [
+                    # 与合成排序同向：合成 rank_point 1 是最高分
+                    {"id": f"c{i}", "rank": 7 - i} for i in range(1, 7)]},
+                ensure_ascii=False), encoding="utf-8")
+            out = t / "cal.json"
+            proc = run(CALIBRATE_SCRIPT, "--synthetic",
+                       str(study / "08_compare" / "compare.json"),
+                       "--real", str(real), "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cal = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIsNotNone(cal["metrics"]["spearman_rho"])
+            self.assertGreater(cal["metrics"]["spearman_rho"], 0.9)
+            self.assertEqual(cal["ceiling"]["source"], "assumed_0.85",
+                             "只给排序的基准不满足 measured 的溯源要求，天花板必须是假设值")
+
+    def test_builtin_pricing_ruler_passes_the_lint_it_enforces_on_others(self) -> None:
+        """默认尺子必须自己过自己的闸门：否则「新研究请改用 v2」是条空话。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            anchors = t / "builtin.json"
+            dump = (
+                "import json,sys;"
+                f"sys.path.insert(0,{str(SCRIPTS)!r});"
+                "import score_ssr as s;"
+                "cfg=s.SCALES['pricing'];"
+                "print(json.dumps({'scale_label':cfg['label'],"
+                "'anchor_set_id':cfg['anchor_set_id'],'sets':cfg['sets']},"
+                "ensure_ascii=False))"
+            )
+            built = subprocess.run([sys.executable, "-c", dump],
+                                   capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(built.returncode, 0, built.stderr)
+            anchors.write_text(built.stdout, encoding="utf-8")
+            payload = json.loads(built.stdout)
+            self.assertEqual(payload["anchor_set_id"], "builtin-pricing-v2")
+
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(anchors), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["n_errors"], 0)
+            self.assertEqual(set(report["coverage"]["monotonicity_by_set"].values()), {"ok"})
+
+    def test_v1_pricing_ruler_is_still_available_for_reproducing_old_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = self._personas(t / "personas.csv", 2)
+            out = t / "scores.json"
+            proc = run(SCORE_SCRIPT, "--responses", str(self._responses(t)),
+                       "--scale", "pricing-v1", "--backend", "fallback",
+                       "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            scores = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(scores["anchor_set_id"], "builtin-pricing-v1")
+            self.assertEqual(len(scores["responses"]), 2)
+
+    @staticmethod
+    def _responses(t: Path) -> Path:
+        path = t / "responses.json"
+        path.write_text(json.dumps([
+            {"persona_id": "p001", "response": "这个价我得掂量一下。"},
+            {"persona_id": "p002", "response": "还行，能接受。"},
+        ], ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_anchor_hash_ignores_reindentation_of_a_custom_ruler(self) -> None:
+        """只改缩进不该被当成换尺子；改一个字才该。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sets = {f"s{i}": ["我完全不接受", "我大概不会接受", "我说不好",
+                              "我大概能接受", "我很乐意接受"] for i in range(1, 5)}
+            body = {"scale_label": "t", "anchor_set_id": "custom-1", "sets": sets}
+            a, b = t / "a.json", t / "b.json"
+            a.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+            b.write_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                         encoding="utf-8")
+            hashes = []
+            for path in (a, b):
+                out = t / (path.stem + "_scores.json")
+                proc = run(SCORE_SCRIPT, "--text", "还行。", "--out", str(out),
+                           "--scale", "custom", "--custom-anchors", str(path),
+                           "--backend", "fallback")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                hashes.append(json.loads(out.read_text(encoding="utf-8"))["anchor_sha256"])
+            self.assertEqual(hashes[0], hashes[1])
+
+            sets["s1"][2] = "我说不太准"
+            b.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+            out = t / "changed.json"
+            run(SCORE_SCRIPT, "--text", "还行。", "--out", str(out),
+                "--scale", "custom", "--custom-anchors", str(b), "--backend", "fallback")
+            self.assertNotEqual(hashes[0],
+                                json.loads(out.read_text(encoding="utf-8"))["anchor_sha256"])
+
+    def test_midpoint_may_hedge_with_a_negated_intensifier(self) -> None:
+        """「不一定」是中性，不是强度词；旧检查把它当中点违规。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            anchors = t / "anchors.json"
+            anchors.write_text(json.dumps({"scale_label": "hedge", "sets": {
+                f"s{i}": ["我完全不接受", "我大概不会接受", "我不一定接受",
+                          "我大概能接受", "我很乐意接受"] for i in range(1, 5)}},
+                ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(anchors), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_midpoint_still_rejects_a_real_intensifier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            anchors = t / "anchors.json"
+            anchors.write_text(json.dumps({"scale_label": "strong", "sets": {
+                f"s{i}": ["我完全不接受", "我大概不会接受", "我完全说不好",
+                          "我大概能接受", "我很乐意接受"] for i in range(1, 5)}},
+                ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(anchors), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("midpoint_not_neutral", proc.stdout)
 
 
 if __name__ == "__main__":

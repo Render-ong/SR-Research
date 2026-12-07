@@ -5,6 +5,7 @@
     analyze  personas + responses + scores -> 05_scores/summary.json
                                              + 06_analysis/segments.json
     verify   required-file check + INDEX.md + sha256 manifest + optional zip
+    study    init / check — a study = N stimuli sharing ONE personas+questions set
 
 What is deliberately NOT here
 -----------------------------
@@ -67,6 +68,8 @@ OPTIONAL = [
     ("联合分组", "01_brief/joint_groups.json"),
     ("设计配额", "01_brief/quota.json"),
     ("提示词留档", "04_interviews/prompts.jsonl"),
+    ("披露清单", "01_brief/disclosure.json"),
+    ("人设来源", "02_personas/personas_meta.json"),
 ]
 
 DEFAULT_DIMS = ["archetype", "age", "income", "role", "budget", "location"]
@@ -77,9 +80,14 @@ def now_iso() -> str:
 
 
 def read_json(path: Path, default: Any = None) -> Any:
+    """Read JSON, returning default when the file is missing or unreadable.
+
+    Accepts str as well as Path: the CLI hands over argparse strings, and a
+    Windows-side GBK file raises UnicodeDecodeError (a ValueError), not OSError.
+    """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return default
 
 
@@ -120,6 +128,32 @@ def load_personas(run_dir: Path) -> Dict[str, Dict[str, str]]:
             str(row.get("id") or f"p{i:03d}"): row
             for i, row in enumerate(csv.DictReader(f), start=1)
         }
+
+
+def file_sha256(path: Path) -> Optional[str]:
+    try:
+        return sha256_of(path)
+    except OSError:
+        return None
+
+
+def contract_fingerprint(run_dir: Path, scores: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings that must be byte-identical across all stimuli of a study.
+
+    study check compares these; validate.py compare accepts the same hashes so a
+    cross-stimulus table can be refused before any statistic is computed.
+    """
+    meta = read_json(run_dir / "00_meta" / "run.json", {}) or {}
+    return {
+        "personas_sha256": file_sha256(run_dir / "02_personas" / "personas.csv"),
+        "questions_sha256": file_sha256(run_dir / "01_brief" / "questions.json"),
+        "scale": scores.get("scale"),
+        "anchor_set_id": meta.get("anchor_set_id") or scores.get("anchor_set_id") or "",
+        # id 是人写的、可以写错；哈希是 scoring 算的，改一个字就变。
+        "anchor_sha256": scores.get("anchor_sha256") or "",
+        "embedding_model": scores.get("embedding_model"),
+        "is_true_ssr": scores.get("is_true_ssr") is True,
+    }
 
 
 def age_group(age: Any) -> str:
@@ -190,6 +224,182 @@ def verdict_of(mean: Optional[float]) -> Optional[Dict[str, Any]]:
     }
 
 
+PERSONA_GRADES = {
+    "A": "真实个体记录：客户/会员真实名单或公开数据集里的真实记录，字段有据可查。",
+    "B": "基于真实分布的构造：年龄/收入/家庭结构对齐公开统计或真实调研分布，个体是合成的。",
+    "C": "纯合成：凭行业经验与常识撰写，没有外部分布依据。",
+}
+GRADE_UNKNOWN = "unknown"
+
+
+def load_persona_meta(run_dir: Path) -> Dict[str, Any]:
+    """Persona provenance sidecar: 02_personas/personas_meta.json.
+
+    The CSV cannot carry its own provenance (a column repeated 30 times is not
+    provenance), so the grade lives next to it. Absent or invalid → `unknown`,
+    which the report must treat exactly like C: this batch of personas, not the
+    population they were modelled on.
+    """
+    path = run_dir / "02_personas" / "personas_meta.json"
+    obj = read_json(path, None)
+    if not isinstance(obj, dict):
+        obj = {}
+    declared = str(obj.get("grade") or "").strip().upper()
+    grade = declared if declared in PERSONA_GRADES else GRADE_UNKNOWN
+    return {
+        "present": bool(obj),
+        "declared": declared,
+        "grade": grade,
+        "grade_label": PERSONA_GRADES.get(grade, "未声明，按 C 对待"),
+        "basis": str(obj.get("basis") or ""),
+        "n_personas": len(load_personas(run_dir)),
+        "path": str(path),
+    }
+
+
+# 披露不是装饰：这六项缺任何一项，读者都无法判断这份报告该打几折。
+DISCLOSURE_ELEMENTS = [
+    ("synthetic", "合成受访者声明"),
+    ("model", "驱动模型与版本"),
+    ("persona_source", "人设来源等级"),
+    ("questions_ref", "问题清单引用"),
+    ("scale", "量表与锚定集"),
+    ("calibration", "校准状态"),
+]
+REVIEWER_PLACEHOLDERS = {"", "-", "—", "待定", "tbd", "todo", "无", "n/a", "na", "我",
+                         "agent", "ai", "someone", "xxx"}
+CALIBRATION_STATES = ("measured", "assumed", "none")
+
+
+def check_disclosure(run_dir: Path, meta: Dict[str, Any], scores: Dict[str, Any],
+                     persona_meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Audit 01_brief/disclosure.json against the archive itself.
+
+    Two jobs, both mechanical:
+      1. all six elements present and non-empty, plus a named reviewer;
+      2. the claims match the files — a `measured` calibration with no
+         calibration.json, or a `synthetic: false` on an SSR run, is a lie the
+         archive can catch on its own.
+    """
+    required = meta.get("disclosure_required") is True
+    path = run_dir / "01_brief" / "disclosure.json"
+    problems: List[str] = []
+    result: Dict[str, Any] = {
+        "required": required, "path": str(path), "status": "skipped",
+        "problems": problems, "elements": {}, "cross_checks": {},
+    }
+    if not required:
+        result["note"] = ("本档案建于披露关卡之前（run.json 没有 disclosure_required），"
+                          "不强制披露；新档案会自动要求。")
+        return result
+
+    obj = read_json(path, None)
+    if not isinstance(obj, dict):
+        problems.append(
+            "01_brief/disclosure.json is missing or not an object; "
+            "copy templates/disclosure.json and fill the six elements + reviewer")
+        result["status"] = "missing"
+        return result
+
+    result["status"] = "checked"
+    for key, label in DISCLOSURE_ELEMENTS:
+        value = obj.get(key)
+        ok = value not in (None, "", [], {})
+        if isinstance(value, dict):
+            ok = any(v not in (None, "", [], {}) for v in value.values())
+        result["elements"][key] = {"label": label, "present": bool(ok)}
+        if not ok:
+            problems.append(f"disclosure.json 缺「{label}」（{key}）")
+
+    reviewer = obj.get("reviewer") if isinstance(obj.get("reviewer"), dict) else {}
+    name = str(reviewer.get("name") or "").strip()
+    result["reviewer"] = {"name": name, "role": str(reviewer.get("role") or ""),
+                          "reviewed_at": str(reviewer.get("reviewed_at") or "")}
+    if name.lower() in REVIEWER_PLACEHOLDERS:
+        problems.append(
+            "disclosure.json 的 reviewer.name 为空或占位（必须是真实复核人的名字，"
+            "合成结果没有署名复核人不算完成披露）")
+
+    # --- 交叉核对：声明必须和档案里的文件对得上 -------------------------
+    checks: Dict[str, Any] = {}
+    if scores:
+        claimed = obj.get("synthetic")
+        checks["synthetic"] = {"claimed": claimed, "actual": True}
+        if claimed is not True:
+            problems.append(
+                "disclosure.json 声明 synthetic 不是 true；本流水线的回答全部由模型生成，"
+                "把合成回答写成人访是披露造假")
+        n_claim = _num((obj.get("persona_source") or {}).get("n_personas")
+                       if isinstance(obj.get("persona_source"), dict) else None)
+        if n_claim is not None and persona_meta["n_personas"] \
+                and int(n_claim) != persona_meta["n_personas"]:
+            problems.append(
+                f"disclosure 写的人设数 {int(n_claim)} 与 personas.csv 的 "
+                f"{persona_meta['n_personas']} 不符")
+        scale_block = obj.get("scale") if isinstance(obj.get("scale"), dict) else {}
+        want = str(scale_block.get("name") or "").strip()
+        got = str(scores.get("scale") or "").strip()
+        if want and got and want != got:
+            problems.append(f"disclosure 的量表 {want} 与 scores.json 的 {got} 不符")
+        want_anchor = str(scale_block.get("anchor_set_id") or "").strip()
+        # run.json 的 id 是人手打的，常常是空的；评分时实际用的 id 在 scores.json。
+        # 只比 run.json 会让「披露写 A、实跑用 B」在 run.json 为空时静默通过。
+        got_anchor = str(meta.get("anchor_set_id")
+                         or scores.get("anchor_set_id") or "").strip()
+        if want_anchor and got_anchor and want_anchor != got_anchor:
+            problems.append(
+                f"disclosure 的锚定集 {want_anchor} 与实跑用的 {got_anchor} 不符")
+        cal = obj.get("calibration") if isinstance(obj.get("calibration"), dict) else {}
+        cal_status = str(cal.get("status") or "").strip().lower()
+        checks["calibration"] = {"claimed": cal_status}
+        if cal_status and cal_status not in CALIBRATION_STATES:
+            problems.append(f"disclosure 的 calibration.status={cal_status!r}；"
+                            f"只允许 {'/'.join(CALIBRATION_STATES)}")
+        if cal_status == "measured":
+            cal_path = run_dir / "09_calibration" / "calibration.json"
+            cal_obj = read_json(cal_path, None)
+            real = isinstance(cal_obj, dict) and \
+                str(cal_obj.get("calibration_status") or "") == "measured"
+            checks["calibration"]["file"] = str(cal_path)
+            checks["calibration"]["actual"] = "measured" if real else "missing/assumed"
+            if not real:
+                problems.append(
+                    "disclosure 声明已校准（measured），但 09_calibration/calibration.json "
+                    "不存在或天花板仍是假设值；未校准就写未校准")
+
+    grade_claim = obj.get("persona_source") if isinstance(obj.get("persona_source"), dict) else {}
+    claimed_grade = str(grade_claim.get("grade") or "").strip().upper()
+    if claimed_grade and persona_meta["present"]:
+        checks["persona_grade"] = {"claimed": claimed_grade, "actual": persona_meta["grade"]}
+        if claimed_grade != persona_meta["grade"]:
+            problems.append(
+                f"disclosure 的人设来源等级 {claimed_grade} 与 "
+                f"personas_meta.json 的 {persona_meta['grade']} 不符")
+
+    result["cross_checks"] = checks
+    return result
+
+
+# 「代表性」是合成调研里最容易被随手写下、也最贵的一句话。这些模式只拦
+# 明确的主张；"不代表真实市场""不具有代表性"因为带了否定词，不会命中。
+REPRESENTATIVENESS_PATTERNS = (
+    r"(?<!不)具有代表性",
+    r"(?<!不)具备代表性",
+    r"(?<!不)代表(?:整体|全体|全国|中国|该人群|这类人群|这类消费者|目标人群)",
+    r"(?<!不)普遍(?:如此|认为|接受|偏好)",
+    r"(?<!不)典型(?:样本|消费者|用户|客户)",
+)
+
+
+def claims_representativeness(text: str) -> str:
+    """Return the first phrase that claims representativeness, else ""."""
+    for pattern in REPRESENTATIVENESS_PATTERNS:
+        found = re.search(pattern, text or "")
+        if found:
+            return found.group(0)
+    return ""
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     for folder in FOLDERS:
@@ -211,50 +421,242 @@ def cmd_init(args: argparse.Namespace) -> int:
         "price": args.price if args.price is not None else meta.get("price", ""),
         "replicates": args.replicates or meta.get("replicates") or 2,
     })
+    if getattr(args, "anchor_set_id", ""):
+        meta["anchor_set_id"] = args.anchor_set_id
+    meta.setdefault("anchor_set_id", "")
+    # 新档案自动开披露关卡；旧档案没有这个键，verify 就不按新标准要求它，
+    # 这样「旧档案照样能 verify」这条设计目标还成立。
+    meta.setdefault("disclosure_required", True)
     write_json(meta_path, meta)
     log(run_dir, f"init name={meta['name']} type={meta['research_type']} scale={meta['scale']}")
     print(json.dumps({"status": "ok", "run_dir": str(run_dir), "meta": str(meta_path)}, ensure_ascii=False))
     return 0
 
 
-def bootstrap_ci(values: List[float], n_boot: int, level: float = 0.95,
-                 seed: int = 20261127) -> Optional[Dict[str, Any]]:
-    """Percentile bootstrap CI for a mean, deterministic seed.
+DEFAULT_RHO = 0.7          # 口径定值，见 docs/ARCHITECTURE_PLAN.md 第九节
+RHO_MIN_REPLICATES = 3     # m < 3 时 ρ 估不稳，退化为假设值
+RHO_MIN_CLUSTERS = 5
+MIN_SEGMENT_PERSONAS = 30  # 单元格最小独立人设，低于此只作方向提示
+MDD_Z = 1.96
+# 分位自举的一致性依赖「簇足够多」。k 个簇的重抽，均值只落在有限个支撑点上：
+# k=1 只有 1 个（区间宽度恒为 0），k=2 只有 3 个，k=4 也只有几十个。此时
+# 分位区间的实际覆盖率远低于名义 95%，「整簇重抽」并不能把它修好。
+# 少簇的常规近似修法是按 t(k-1,0.975)/z(0.975) 放大半宽（cluster-robust
+# 文献里的通行做法）；k 到 10 才回到纯分位区间——与 compare_stimuli.py 的
+# MIN_PERSONAS_FOR_RANK=10 对齐，两处门槛不要各说各话。
+MIN_CLUSTERS_FOR_PERCENTILE = 10
+T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+        14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+        20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+        26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042}
 
-    Resamples ANSWERS, not people — with replicates the CI is narrower than a
-    person-level resample would be. This measures the stability of the synthetic
-    text-to-score mapping; it is NOT a real-population sampling error.
+
+def critical_value(k: int) -> float:
+    """Critical value for a 95% interval built on k clusters.
+
+    z=1.96 only holds when the cluster count is large. Below 10 we use the
+    t(k-1) value, which is what makes a 2-cluster interval honestly enormous
+    instead of narrowly wrong.
+    """
+    if k >= MIN_CLUSTERS_FOR_PERCENTILE:
+        return MDD_Z
+    # k 个簇的自由度是 k-1；0 或负数在调用点已被拦掉，这里给最保守值兜底。
+    return T975.get(k - 1, T975[1])
+DEFAULT_BOOT = 2000        # 整簇重抽样，默认开启
+
+
+def clusters_from(persona_scores: Dict[str, List[float]]) -> Dict[str, List[float]]:
+    """Turn per-persona score lists into bootstrap clusters.
+
+    Responses with no `meta.persona.id` are split into singleton clusters: if
+    they were merged under one "?" cluster, every unassigned answer would look
+    perfectly correlated within that cluster and n_eff would be inflated.
+    """
+    clusters: Dict[str, List[float]] = {}
+    for pid, vals in persona_scores.items():
+        if not vals:
+            continue
+        if pid == "?":
+            for i, value in enumerate(vals):
+                clusters[f"?{i}"] = [value]
+        else:
+            clusters[pid] = list(vals)
+    return clusters
+
+
+def estimate_rho(clusters: Dict[str, List[float]]) -> Optional[Dict[str, Any]]:
+    """One-way random-effects estimate of the within-persona correlation.
+
+    ρ is what makes the design effect bite: with m replicates per persona, the
+    effective sample is n / (1 + (m-1)ρ), not n. Estimated only when every
+    cluster has ≥ 3 replicates (m=2 estimates are too unstable to report) and
+    there are ≥ 5 clusters; otherwise the caller falls back to DEFAULT_RHO.
+    """
+    k = len(clusters)
+    sizes = [len(v) for v in clusters.values()]
+    n = sum(sizes)
+    if k < RHO_MIN_CLUSTERS or n - k < 1 or min(sizes) < RHO_MIN_REPLICATES:
+        return None
+    grand = sum(sum(v) for v in clusters.values()) / n
+    ssb = sum(len(v) * (sum(v) / len(v) - grand) ** 2 for v in clusters.values())
+    ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in clusters.values())
+    msb = ssb / (k - 1)
+    msw = ssw / (n - k)
+    m0 = (n - sum(len(v) ** 2 for v in clusters.values()) / n) / (k - 1)
+    denom = msb + (m0 - 1) * msw
+    if denom <= 0:
+        return None
+    rho = (msb - msw) / denom
+    return {
+        "rho": round(min(max(rho, 0.0), 0.99), 4),
+        # 负的 ρ 在数学上可能（组内比随机更不像），但 deff 只对 ρ>=0 有定义；
+        # 记下原值，读者才知道这个 0 是估出来的还是截断的。
+        "rho_raw": round(rho, 4),
+        "rho_clamped": bool(rho < 0 or rho > 0.99),
+        "n_clusters": k,
+        "n_responses": n,
+        "m_bar": round(n / k, 4),
+        "msb": round(msb, 4),
+        "msw": round(msw, 4),
+    }
+
+
+def cluster_bootstrap_ci(clusters: Dict[str, List[float]], n_boot: int,
+                         level: float = 0.95,
+                         seed: int = 20261127) -> Optional[Dict[str, Any]]:
+    """Percentile bootstrap over PERSONAS, not answers, plus n_eff and mdd.
+
+    Resampling answers treats each replicate as independent evidence; it is not,
+    so the interval comes out 1.5-2.5x too narrow. Resampling whole personas
+    keeps each one's replicates together and is the unit the design effect is
+    defined on. It still covers only persona-to-persona variation under this
+    persona set — not real-population sampling error, not anchor error.
 
     n_boot is clamped to at least 200: below that the percentile tails are too
-    sparse to index meaningfully (a 150-draw "95% CI" would top out near the
-    73rd percentile and make two groups look different too easily).
+    sparse to index meaningfully.
+
+    Few clusters is a different failure and is handled explicitly: k=1 returns
+    no interval at all (`ci_method="no_ci"`), 2<=k<10 widens the bootstrap
+    half-width by t(k-1)/z, and only k>=10 is reported as a plain percentile
+    interval. Resampling cannot create between-cluster information that the
+    design does not have.
+
+    Zero between-persona variance is the third degenerate case: k identical
+    values give a zero-width interval and mdd=0, which reads as "perfect
+    precision" and lets any spread look detectable. It also gets `no_ci`.
     """
-    if len(values) < 2:
+    if not clusters:
         return None
     try:
         n_boot = int(n_boot)
     except (TypeError, ValueError):
         return None
-    if n_boot <= 1:
+    if n_boot < 1:
         return None
+    # Below 200 the percentile tails are too sparse to index meaningfully, so a
+    # small-but-positive value is raised rather than rejected. Returning None
+    # here would silently drop the interval (and crash callers that index it).
     n_boot = max(n_boot, 200)
-    import random as _random
-    rng = _random.Random(seed)
+
+    pids = sorted(clusters)
+    k = len(pids)
+    values = [x for pid in pids for x in clusters[pid]]
     n = len(values)
-    means = []
-    for _ in range(n_boot):
-        sample = [values[rng.randrange(n)] for _ in range(n)]
-        means.append(sum(sample) / n)
-    means.sort()
-    last = len(means) - 1
-    lo = means[int((1 - level) / 2 * last)]
-    hi = means[int((1 + level) / 2 * last)]
+    if not n:
+        return None
+    mean = sum(values) / n
+    sd = (sum((x - mean) ** 2 for x in values) / n) ** 0.5
+
+    rho_info = estimate_rho(clusters)
+    rho = rho_info["rho"] if rho_info else DEFAULT_RHO
+    rho_source = "estimated" if rho_info else "assumed"
+    m_bar = n / k if k else 1.0
+    deff = 1 + (m_bar - 1) * rho
+    n_eff = n / deff if deff > 0 else float(n)
+    crit = critical_value(k)
+    # crit·√2·SD/√n_eff: the smallest difference between two equally sized
+    # cells that this design could detect. Below it, a ranking is noise.
+    mdd = crit * (2 ** 0.5) * sd / (n_eff ** 0.5) if n_eff > 0 else None
+
+    ci = None
+    ci_raw = None
+    ci_clamped = False
+    if k == 1:
+        # 一个簇：重抽每次都抽到它自己，分位区间退化成 [mean, mean]。那不是
+        # "很准"，是"根本没估"。宁可没有区间，也不给一个假的精度。
+        ci_method, ci_reason = "no_ci", "single_cluster"
+    elif sd <= 0:
+        # 所有人设得分完全一致：重抽每次回到同一批值，区间宽度恒为 0，mdd 也会
+        # 变成 0——那等于宣称"任何极差都可检出"。这同样是假精度，而且比 k=1
+        # 更危险（区间非空、mdd 非空，下游会当成"可以排序"）。零方差通常不是
+        # 好消息，是评分退化或人设同质化的征兆，先查这个再谈区间。
+        ci_method, ci_reason = "no_ci", "zero_variance"
+        mdd = None
+    else:
+        import random as _random
+        rng = _random.Random(seed)
+        means = []
+        for _ in range(n_boot):
+            drawn = [pids[rng.randrange(k)] for _ in range(k)]
+            total = 0.0
+            count = 0
+            for pid in drawn:
+                vals = clusters[pid]
+                total += sum(vals)
+                count += len(vals)
+            means.append(total / count)
+        means.sort()
+        last = len(means) - 1
+        ci_raw = [means[int((1 - level) / 2 * last)],
+                  means[int((1 + level) / 2 * last)]]
+        if k >= MIN_CLUSTERS_FOR_PERCENTILE:
+            ci_method, ci_reason = "bootstrap_percentile", ""
+            ci = [round(ci_raw[0], 4), round(ci_raw[1], 4)]
+        else:
+            # 少簇时把半宽按 t(k-1)/z 放大。这一步不上报"更准"，只把区间拉回到
+            # 覆盖率该有的量级：k=2 时会宽到接近整根 1–5 量表，这才是实话。
+            ci_method, ci_reason = "bootstrap_t_widened", ""
+            half = (ci_raw[1] - ci_raw[0]) / 2
+            widened = [mean - half * crit / MDD_Z, mean + half * crit / MDD_Z]
+            lo, hi = max(widened[0], 1.0), min(widened[1], 5.0)
+            ci_clamped = (lo != widened[0]) or (hi != widened[1])
+            ci = [round(lo, 4), round(hi, 4)]
+
+    note = "按人设整簇重抽样；覆盖人设间变异，不含真人抽样误差与锚定误差。"
+    if ci_reason == "single_cluster":
+        note = ("只有 1 个簇（同一人设/联合组内部的重复回答）：重抽不产生簇间变异，"
+                "区间无法估计，故不给 ci95。至少 2 个独立人设才有区间。")
+    elif ci_reason == "zero_variance":
+        note = ("所有人设得分完全相同（簇间方差为 0）：区间宽度恒为 0、mdd 也会是 0，"
+                "两者都是假精度，故都不给。先查评分是否退化、人设是否同质化。")
+    elif ci_method == "bootstrap_t_widened":
+        note = (f"只有 {k} 个簇，纯分位区间偏窄，半宽已按 t({k - 1})/z 放大到名义 95%"
+                f"（放大 {crit / MDD_Z:.2f} 倍）。区间仍只覆盖人设间变异，"
+                "不含真人抽样误差与锚定误差。")
+
     return {
         "n": n,
-        "mean": round(sum(values) / n, 4),
-        "ci95": [round(lo, 4), round(hi, 4)],
+        "n_clusters": k,
+        "mean": round(mean, 4),
+        "sd": round(sd, 4),
+        "ci95": ci,
+        "ci95_boot_only": [round(ci_raw[0], 4), round(ci_raw[1], 4)] if ci_raw else None,
+        "ci_method": ci_method,
+        "ci_reason": ci_reason,
+        "ci_widen_factor": round(crit / MDD_Z, 4),
+        "ci_clamped": ci_clamped,
         "n_boot": n_boot,
-        "note": "对合成回答重采样；置信区间覆盖的是文本映射稳定性，不是真人抽样误差。",
+        "n_eff": round(n_eff, 2),
+        "deff": round(deff, 4),
+        "rho": rho,
+        "rho_source": rho_source,
+        "rho_detail": rho_info,
+        "mdd": round(mdd, 4) if mdd is not None else None,
+        "mdd_z": crit,
+        "unit": "persona",
+        "coverage": {"persona": "measured", "model": "not_covered", "anchor": "not_covered"},
+        "note": note,
     }
 
 
@@ -337,6 +739,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not rows:
         raise SystemExit("scores.json contains no scored responses")
     personas = load_personas(run_dir)
+    persona_source = load_persona_meta(run_dir)
+    boot_n = int(getattr(args, "bootstrap", 0) or 0)
 
     persona_scores: Dict[str, List[float]] = defaultdict(list)
     persona_urls: Dict[str, set] = defaultdict(set)
@@ -385,26 +789,40 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     dims = [d.strip() for d in (args.dims or "").split(",") if d.strip()] or DEFAULT_DIMS
     segments: Dict[str, List[Dict[str, Any]]] = {}
     for dim in dims:
-        groups: Dict[str, List[float]] = defaultdict(list)
+        # Keep the persona split, not just the flat values: the bootstrap must
+        # resample whole personas or the group CI repeats the answer-level error.
+        groups: Dict[str, Dict[str, List[float]]] = {}
         for pid, vals in persona_scores.items():
             persona = personas.get(pid) or {}
             value = bucket_value(dim, persona)
             if value:
-                groups[value].extend(vals)
+                groups.setdefault(value, {})[pid] = list(vals)
         if len(groups) < 2:
             continue
         segments[dim] = []
-        for name, vals in sorted(groups.items(), key=lambda kv: -sum(kv[1]) / len(kv[1])):
+
+        def _group_mean(members: Dict[str, List[float]]) -> float:
+            flat = [x for v in members.values() for x in v]
+            return sum(flat) / len(flat)
+
+        for name, members in sorted(groups.items(), key=lambda kv: -_group_mean(kv[1])):
+            flat = [x for v in members.values() for x in v]
             entry: Dict[str, Any] = {
                 "group": name,
-                "n": len(vals),
-                "mean": round(sum(vals) / len(vals), 4),
-                "min": round(min(vals), 4),
-                "max": round(max(vals), 4),
-                "small_sample": len(vals) < 10,
+                "n": len(flat),
+                "n_personas": len(members),
+                "mean": round(sum(flat) / len(flat), 4),
+                "min": round(min(flat), 4),
+                "max": round(max(flat), 4),
+                "small_sample": len(members) < MIN_SEGMENT_PERSONAS,
             }
-            if getattr(args, "bootstrap", 0):
-                entry["ci95"] = bootstrap_ci(vals, args.bootstrap)
+            if boot_n:
+                entry["uncertainty"] = cluster_bootstrap_ci(members, boot_n)
+                # legacy key: older summaries/reports read segments[*].ci95.
+                # ci_method/ci_reason 一并抬到同一层：报告要按分组判「有没有区间、
+                # 为什么没有」，只嵌在 uncertainty 里会让人读到 ci95=None 却查不到原因。
+                entry.update({k: (entry["uncertainty"] or {}).get(k)
+                              for k in ("ci95", "ci_method", "ci_reason")})
             segments[dim].append(entry)
 
     filled_urls = [u for u in persona_urls.values() if u]
@@ -441,8 +859,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 "mean": round(sum(vals) / len(vals), 4),
                 "is_joint_group": True,
             }
-            if getattr(args, "bootstrap", 0):
-                entry["ci95"] = bootstrap_ci(vals, args.bootstrap)
+            if boot_n:
+                # A joint group is one construct, so it contributes exactly one
+                # cluster. Resampling then has nothing to resample: the interval
+                # degenerates to a point, which is false precision rather than
+                # evidence. cluster_bootstrap_ci returns ci95=None here.
+                entry["uncertainty"] = cluster_bootstrap_ci({pid: list(vals)}, boot_n)
+                entry.update({k: (entry["uncertainty"] or {}).get(k)
+                              for k in ("ci95", "ci_method", "ci_reason")})
             joint_groups.append(entry)
 
     mean_value = scores.get("mean_score")
@@ -485,7 +909,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if research["has_placeholder_material"]:
         warnings.append("检测到 example.invalid 等占位来源，本次只能验证流程。")
     if any(group.get("small_sample") for table in segments.values() for group in table):
-        warnings.append("存在少于 10 条回答的分组，只能作为方向提示。")
+        warnings.append(
+            f"存在少于 {MIN_SEGMENT_PERSONAS} 个独立人设的分组（按人设计，不按回答条数），"
+            "只能作为方向提示。")
     if joint_groups:
         warnings.append(
             "存在 %d 个联合组（%s），分数已单列在 joint_groups，不并入人设分群。"
@@ -494,6 +920,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not personas:
         warnings.append(
             "人设库缺失或为空：无法分群，也无法区分联合组，结果只在 overall 中统计。")
+    if persona_source["grade"] in ("C", GRADE_UNKNOWN):
+        warnings.append(
+            f"人设来源等级 {persona_source['grade']}（{persona_source['grade_label']}）："
+            "结论只能写「这 %d 个人设怎么看」，不得写「这类消费者怎么看」；"
+            "n_eff 是这批人设内部的有效样本量，不是抽样下的有效样本量，"
+            "不能换算成对真实人群成立的置信度。" % max(persona_source["n_personas"], 0))
+    elif persona_source["grade"] == "B":
+        warnings.append(
+            "人设来源等级 B（分布对齐真实统计、个体是合成的）：可以写「按 XX 分布构造的"
+            "人设样本」，不能写「随机抽样」或「具有代表性」。")
     if stray_ids:
         warnings.append(
             "%d 个 id 不在 personas.csv 且没有联合组标记（%s），已排除出分群与联合组统计。"
@@ -503,15 +939,63 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not segments and personas:
         warnings.append("--dims 没有产出任何有效分组（列名拼错或取值全空？），分群结论不可用。")
 
-    bootstrap_out: Optional[Dict[str, Any]] = None
-    if getattr(args, "bootstrap", 0):
-        all_scores = [float(row.get("score", 3.0)) for row in rows]
-        bootstrap_out = bootstrap_ci(all_scores, args.bootstrap)
-        if bootstrap_out:
+    uncertainty: Optional[Dict[str, Any]] = None
+    if boot_n:
+        uncertainty = cluster_bootstrap_ci(clusters_from(persona_scores), boot_n)
+        if uncertainty:
             warnings.append(
-                "置信区间来自合成回答的重采样；两分位差是否可信请对比各组的 ci95 是否重叠，"
-                "而不是直接比较均值。它仍不是真人抽样误差。"
+                "区间按人设整簇重抽样（n_eff 才是有效样本量，不要把调用次数当样本量）；"
+                "两个分位差能不能排，先看 ci95 是否重叠、再看极差是否超过 mdd。"
             )
+            if uncertainty["rho_source"] == "assumed":
+                warnings.append(
+                    f"ρ 未能由数据估计（需每人 ≥{RHO_MIN_REPLICATES} 轮），按 {DEFAULT_RHO} 假设，需核实。")
+            if uncertainty["ci_method"] == "bootstrap_t_widened":
+                warnings.append(
+                    f"整体只有 {uncertainty['n_clusters']} 个独立人设：纯分位区间偏窄，"
+                    f"已按 t({uncertainty['n_clusters'] - 1}) 放大半宽 "
+                    f"{uncertainty['ci_widen_factor']:.2f} 倍；这个区间只能说明「不知道」，"
+                    "不能用来宣称差异显著。")
+            elif uncertainty["ci_method"] == "no_ci":
+                if uncertainty.get("ci_reason") == "zero_variance":
+                    warnings.append(
+                        "所有人设得分完全相同（簇间方差为 0）：区间与 mdd 都无法估计，"
+                        "本次既不给区间也不能排序。先查评分是否退化、人设是否同质化。")
+                else:
+                    warnings.append(
+                        "只有 1 个独立人设：人设间变异无法估计，本次不给置信区间。")
+
+    # 分群里的少簇情况单独提出来：一个组只有 1 个人设时，组均值就是一个人的
+    # 均值，任何区间都是假的。
+    thin_groups = [
+        f"{dim}:{g['group']}({g.get('n_personas')})"
+        for dim, table in segments.items() for g in table
+        if (g.get("uncertainty") or {}).get("ci_reason") == "single_cluster"
+    ]
+    if thin_groups:
+        warnings.append(
+            "%d 个分组只有 1 个独立人设（%s），组均值等于一个人的均值，不给区间、"
+            "不得用于任何组间比较。" % (len(thin_groups), ", ".join(thin_groups[:5])))
+    flat_groups = [
+        f"{dim}:{g['group']}({g.get('n_personas')})"
+        for dim, table in segments.items() for g in table
+        if (g.get("uncertainty") or {}).get("ci_reason") == "zero_variance"
+    ]
+    if flat_groups:
+        warnings.append(
+            "%d 个分组内所有人设得分完全一致（%s），这是评分退化或人设同质化的征兆，"
+            "不是「高度一致」；这些组的区间与 mdd 都不成立。"
+            % (len(flat_groups), ", ".join(flat_groups[:5])))
+    widened = [
+        f"{dim}:{g['group']}({g.get('n_personas')})"
+        for dim, table in segments.items() for g in table
+        if (g.get("uncertainty") or {}).get("ci_method") == "bootstrap_t_widened"
+    ]
+    if widened:
+        warnings.append(
+            "%d 个分组的人设数少于 %d（%s），区间已按 t 分布放大；"
+            "这些组之间不要做「谁高谁低」的判断。"
+            % (len(widened), MIN_CLUSTERS_FOR_PERCENTILE, ", ".join(widened[:5])))
 
     summary = {
         "generated_at": now_iso(),
@@ -519,7 +1003,22 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "overall": overall,
         "distribution": distribution,
         "stability": stability,
-        "bootstrap": bootstrap_out,
+        "uncertainty": uncertainty,
+        # legacy view: older reports read summary["bootstrap"], and they only
+        # know these four keys. Keep the shape, do not duplicate the whole block.
+        "bootstrap": None if uncertainty is None else {
+            "n": uncertainty["n"], "mean": uncertainty["mean"],
+            "ci95": uncertainty["ci95"], "n_boot": uncertainty["n_boot"],
+            "note": uncertainty["note"],
+        },
+        "contract": contract_fingerprint(run_dir, scores),
+        "personas_source": {
+            "grade": persona_source["grade"],
+            "label": persona_source["grade_label"],
+            "basis": persona_source["basis"],
+            "declared": persona_source["declared"],
+            "note": "A/B/C 是来源等级，不是质量分数；等级只在报告里约束措辞与推算范围。",
+        },
         "research": research,
         "segments": segments,
         "joint_groups": joint_groups,
@@ -543,14 +1042,208 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "status": "ok",
         "summary": str(summary_path),
         "n_responses": overall["n_responses"],
+        "n_personas": overall["n_personas"],
         "mean_score": overall["mean_score"],
         "stability": stability,
+        "uncertainty": {
+            "ci95": (uncertainty or {}).get("ci95"),
+            "n_eff": (uncertainty or {}).get("n_eff"),
+            "deff": (uncertainty or {}).get("deff"),
+            "rho": (uncertainty or {}).get("rho"),
+            "rho_source": (uncertainty or {}).get("rho_source"),
+            "mdd": (uncertainty or {}).get("mdd"),
+        },
         "segment_dims": list(segments),
         "joint_groups": len(joint_groups),
         "longitudinal": bool(longitudinal),
         "warnings": warnings,
     }, ensure_ascii=False))
     return 0
+
+
+STUDY_FOLDERS = ["00_baseline", "runs", "08_compare", "09_calibration/cases"]
+
+# 这四项是「同一次研究」的定义：任一不同，跨方案统计就不成立。
+STUDY_CONTRACT = [
+    ("personas_sha256", "人设库"),
+    ("questions_sha256", "问题清单"),
+    ("scale", "量表"),
+    ("anchor_set_id", "锚定集"),
+    ("anchor_sha256", "锚定集内容"),
+    ("embedding_model", "嵌入模型"),
+    ("is_true_ssr", "评分内核"),
+]
+
+
+def cmd_study_init(args: argparse.Namespace) -> int:
+    """Create the study envelope. run 目录结构不动，study 是外层。"""
+    study_dir = Path(args.study_dir)
+    for folder in STUDY_FOLDERS:
+        (study_dir / folder).mkdir(parents=True, exist_ok=True)
+    path = study_dir / "study.json"
+    study = read_json(path, {}) or {}
+    created = not study
+    study.setdefault("study_id", args.study_id or study_dir.name)
+    study.setdefault("created_at", now_iso())
+    study.setdefault("shared", {})
+    study.setdefault("stimuli", [])
+    study.setdefault("baseline", {"design": "none", "ref": ""})
+    study.setdefault("gates", {"triage": "", "calibration": ""})
+    write_json(path, study)
+    print(json.dumps({
+        "status": "ok",
+        "created": created,
+        "study_dir": str(study_dir),
+        "study": str(path),
+        "next": "往 study.json 的 stimuli 里写 {id,label,brief,run_dir}，一档一个 run，再跑 study check",
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_study_check(args: argparse.Namespace) -> int:
+    """Verify that every stimulus really shares one set of premises.
+
+    This is where "these 10 price tiers belong to one study" stops being a
+    sentence in the agent's head and becomes a checked object: one stimulus
+    without a run directory fails, one edited persona fails.
+    """
+    study_dir = Path(args.study_dir)
+    result = check_study(study_dir)
+    out_path = Path(args.report) if args.report else study_dir / "08_compare" / "study_check.json"
+    write_json(out_path, result)
+    brief = {k: result[k] for k in
+             ("status", "study_id", "n_stimuli", "problems", "backfilled_study_json")}
+    brief["report"] = str(out_path)
+    print(json.dumps(brief, ensure_ascii=False))
+    if result["problems"] and args.strict:
+        print("STUDY BLOCKED: " + " | ".join(result["problems"]), file=sys.stderr)
+        return 2
+    return 0
+
+
+def check_study(study_dir: Path) -> Dict[str, Any]:
+    study_path = study_dir / "study.json"
+    study = read_json(study_path, None)
+    if not isinstance(study, dict):
+        raise SystemExit(f"study.json missing or not an object: {study_path}")
+
+    problems: List[str] = []
+    stimuli = study.get("stimuli")
+    if not isinstance(stimuli, list) or not stimuli:
+        stimuli = []
+        problems.append("study.json 的 stimuli 为空：一次研究至少要有 1 个方案，"
+                        "缺方案就没有跨方案统计的对象。")
+
+    rows: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    seen_runs: set = set()
+    for idx, stim in enumerate(stimuli):
+        if not isinstance(stim, dict):
+            problems.append(f"stimuli[{idx}] 不是对象")
+            continue
+        sid = str(stim.get("id") or "").strip()
+        run_rel = str(stim.get("run_dir") or "").strip()
+        entry: Dict[str, Any] = {"id": sid, "label": str(stim.get("label") or ""), "run_dir": run_rel}
+        if not sid:
+            problems.append(f"stimuli[{idx}] 缺少 id")
+        elif sid in seen_ids:
+            problems.append(f"stimulus id 重复：{sid}")
+        seen_ids.add(sid)
+        if not run_rel:
+            problems.append(f"{sid or idx}: 缺少 run_dir")
+            rows.append(entry)
+            continue
+        if run_rel in seen_runs:
+            problems.append(f"{sid}: run_dir 与其他方案重复（{run_rel}），一个 run 只能属于一个方案")
+        seen_runs.add(run_rel)
+        run_dir = Path(run_rel)
+        if not run_dir.is_absolute():
+            run_dir = study_dir / run_rel
+        if not run_dir.is_dir():
+            problems.append(f"{sid}: run 目录不存在 {run_dir}")
+            rows.append(entry)
+            continue
+        for label, rel in (("personas", "02_personas/personas.csv"),
+                           ("questions", "01_brief/questions.json"),
+                           ("scores", "05_scores/scores.json")):
+            target = run_dir / rel
+            if not target.is_file():
+                problems.append(f"{sid}: 缺少 {rel}")
+                continue
+            entry[f"{label}_sha256"] = sha256_of(target)
+        scores = read_json(run_dir / "05_scores" / "scores.json", {}) or {}
+        meta = read_json(run_dir / "00_meta" / "run.json", {}) or {}
+        if not scores:
+            problems.append(f"{sid}: scores.json 为空或不可读")
+        # 空方案会让下游的整簇重抽样直接崩（没有簇可抽），所以在校验这一层
+        # 就挡住，而不是等 compare_stimuli 抛 TypeError。
+        if isinstance(scores, dict) and not scores.get("responses"):
+            problems.append(f"{sid}: scores.json 的 responses 为空，这个方案没有可统计的回答")
+        entry.update({
+            "scale": scores.get("scale"),
+            "embedding_model": scores.get("embedding_model"),
+            "is_true_ssr": scores.get("is_true_ssr") is True,
+            # 与 contract_fingerprint 一致：run.json 没写 id 时退到评分时实际用的
+            # id。两处各写一套会让「声明值」和「实跑值」在不同校验里指不同东西。
+            "anchor_set_id": str(meta.get("anchor_set_id")
+                                 or scores.get("anchor_set_id") or ""),
+            "anchor_sha256": str(scores.get("anchor_sha256") or ""),
+            "n_responses": scores.get("n_responses"),
+            "n_personas": len(load_personas(run_dir)),
+        })
+        rows.append(entry)
+
+    hashed = [r for r in rows if r.get("anchor_sha256")]
+    unhashed = [r["id"] for r in rows if not r.get("anchor_sha256")]
+    if hashed and unhashed:
+        # 一部分方案带锚定集哈希、一部分没有（旧版评分）。缺哈希的那几个无法证明
+        # 用的是同一把尺子，混在一起统计等于把两把尺子当成一把。
+        problems.append(
+            "有方案缺锚定集哈希而其他方案有（" + "、".join(unhashed[:5]) + "）："
+            "无法证明这几个方案用的是同一把尺子，重新用当前脚本评分再合并统计。")
+
+    shared: Dict[str, Any] = {}
+    for key, label in STUDY_CONTRACT:
+        values = {r.get(key) for r in rows if r.get(key) not in (None, "")}
+        if len(values) > 1:
+            problems.append(
+                f"{label}不一致（{key}）：{'、'.join(sorted(str(v) for v in values)[:5])}；"
+                "同一 study 的所有方案必须共用一套前提。")
+            shared[key] = None
+        elif values:
+            shared[key] = sorted(values, key=str)[0]
+
+    declared = (study.get("shared") or {}) if isinstance(study.get("shared"), dict) else {}
+    for key, label in STUDY_CONTRACT:
+        want, got = declared.get(key), shared.get(key)
+        # `False` must not be swallowed by an `or ""` fallback: is_true_ssr=False
+        # is a real value and a real mismatch.
+        if want in (None, "") or got in (None, ""):
+            continue
+        if str(want) != str(got):
+            problems.append(f"study.json 声明的{label}与实跑不符（{str(want)[:12]}… vs {str(got)[:12]}…）")
+
+    backfilled = False
+    if not problems:
+        for key, _ in STUDY_CONTRACT:
+            value = shared.get(key)
+            if value is not None and value != "" and declared.get(key) in (None, ""):
+                study.setdefault("shared", {})[key] = value
+                backfilled = True
+        if backfilled:
+            write_json(study_path, study)
+
+    return {
+        "status": "ok" if not problems else "blocked",
+        "study_id": study.get("study_id") or study_dir.name,
+        "n_stimuli": len(rows),
+        "problems": problems,
+        "shared": shared,
+        "backfilled_study_json": backfilled,
+        "stimuli": rows,
+        "generated_at": now_iso(),
+        "note": "只校验前提是否一致，不计算任何统计量；跨方案统计由 compare_stimuli.py 做。",
+    }
 
 
 def archive_files(run_dir: Path, skip: set) -> List[Dict[str, Any]]:
@@ -598,7 +1291,7 @@ def build_index(run_dir: Path, meta: Dict[str, Any], missing: List[Tuple[str, st
         "1. `07_report/report.md`：最终报告（结论、反对意见、真人验证清单、限制）。",
         "2. `01_brief/plan.json` + `plan_check.json`：这次到底要判断什么、自检有没有过。",
         "3. `06_analysis/quality_review.md`：质量抽检表（抽了哪些条、判几分、排除了谁）。",
-        "4. `05_scores/summary.json`：分布、稳定性、分群、置信区间（若启用 --bootstrap）、资料层体检。",
+        "4. `05_scores/summary.json`：分布、稳定性、`uncertainty`（区间 / n_eff / deff / ρ 与来源 / mdd / 覆盖范围）、分群、资料层体检。",
         "5. `04_interviews/responses.json`：逐人逐轮原话（评分输入），`qa` 为逐题回答。",
         "6. `04_interviews/qa_matrix.csv`：逐题问答矩阵（一题一行，Excel 直接打开）。",
         "7. `03_research/research_pack.json`：每个人拿到的资料与自己的 brief。",
@@ -618,7 +1311,7 @@ def build_index(run_dir: Path, meta: Dict[str, Any], missing: List[Tuple[str, st
         "python scripts/score_ssr.py --responses 04_interviews/responses.json \\",
         "  --scale " + str(meta.get("scale") or "purchase_intent")
         + " --backend local --allow-download --out 05_scores/scores.json --strict",
-        "python scripts/run_store.py analyze --run-dir .  # 需要置信区间时加 --bootstrap 2000",
+        "python scripts/run_store.py analyze --run-dir .  # 区间默认按人设整簇重抽；只要点估计加 --no-bootstrap",
         "python scripts/run_store.py verify --run-dir . --strict",
         "```",
         "",
@@ -752,6 +1445,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     "scores are not true SSR (fallback); pass --allow-fallback for smoke archives")
     true_ssr = isinstance(scores, dict) and scores.get("is_true_ssr") is True
 
+    # 披露 + 人设来源：两件事都在档案里能对上账，所以不做成"请你自己写一句"。
+    persona_meta = load_persona_meta(run_dir)
+    disclosure = check_disclosure(run_dir, meta, scores if isinstance(scores, dict) else {},
+                                  persona_meta)
+    problems.extend(disclosure["problems"])
+    if disclosure["required"] and persona_meta["grade"] == GRADE_UNKNOWN:
+        problems.append(
+            "02_personas/personas_meta.json 缺失或 grade 非法：人设来源等级没声明，"
+            "读者无法判断结论能推到多远（未声明一律按 C 对待）")
+
     # 计划是契约：写了但自检没过，等于没写。
     plan_check_path = run_dir / "01_brief" / "plan_check.json"
     plan_check = read_json(plan_check_path, None)
@@ -810,6 +1513,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
             problems.append(
                 "report.md has no 问答对照 appendix (人设表 / 提问表 / 逐人问答表); "
                 "read 04_interviews/qa_matrix.csv instead of retyping the rows")
+        if disclosure["required"]:
+            if "披露" not in report_text:
+                problems.append(
+                    "report.md has no 披露 section; the six elements live in "
+                    "01_brief/disclosure.json but the reader of the report must see them too")
+            if "人设来源" not in report_text:
+                problems.append(
+                    f"report.md does not state 人设来源等级（本次为 {persona_meta['grade']}）; "
+                    "without it the reader cannot tell how far the conclusion travels")
+        # C 级/未声明的人设只能写"这批人设怎么看"。机器只拦最硬的越界说法，
+        # 措辞的分寸仍归 Agent——但"具有代表性"这种一句顶一万句的话，能拦就拦。
+        # 只对新档案生效：旧档案建于这条规则之前，追溯判死会让"旧档案照样能
+        # verify"这条设计目标失效（该说的话仍然在 report 里错着，属于历史债）。
+        if disclosure["required"] and persona_meta["grade"] in ("C", GRADE_UNKNOWN):
+            claim = claims_representativeness(report_text)
+            if claim:
+                problems.append(
+                    f"人设来源等级为 {persona_meta['grade']}，报告却写「{claim}」；"
+                    "纯合成人设不能声称代表性，改成「这 N 个人设怎么看」")
 
     optional_present = [label for label, rel in OPTIONAL if (run_dir / rel).exists()]
     optional_missing = [label for label, rel in OPTIONAL if not (run_dir / rel).exists()]
@@ -847,6 +1569,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "optional_missing": optional_missing,
         "problems": problems,
         "qa_checks": qa_checks,
+        "disclosure": disclosure,
+        "personas_source": persona_meta,
         "index": str(index_path),
         "manifest": str(manifest_path),
         "manifest_files": len(manifest["files"]),
@@ -883,6 +1607,9 @@ def main() -> int:
     p_init.add_argument("--scale", default="")
     p_init.add_argument("--price")
     p_init.add_argument("--replicates", type=int, default=0)
+    p_init.add_argument("--anchor-set-id", default="",
+                        help="Which anchor set the scoring used (e.g. pricing-v2); "
+                             "study check refuses mixed anchor sets")
     p_init.add_argument("--brief", help="Copy an existing brief Markdown into 01_brief/")
     p_init.add_argument("--personas", help="Copy an existing persona CSV into 02_personas/")
     p_init.set_defaults(func=cmd_init)
@@ -890,8 +1617,11 @@ def main() -> int:
     p_analyze = sub.add_parser("analyze", help="Compute distribution/stability/segments")
     p_analyze.add_argument("--run-dir", required=True)
     p_analyze.add_argument("--dims", help="Comma separated persona fields, e.g. archetype,age,income,role")
-    p_analyze.add_argument("--bootstrap", type=positive_int, default=0, metavar="N",
-                           help="Resample answers N times (e.g. 2000; values below 200 are raised to 200) and report 95%% percentile CIs for the overall and per-group means")
+    p_analyze.add_argument("--bootstrap", type=positive_int, default=DEFAULT_BOOT, metavar="N",
+                           help="Resample PERSONAS N times (default %d; values below 200 are raised to 200) "
+                                "and report 95%% percentile CIs plus n_eff/deff/rho/mdd" % DEFAULT_BOOT)
+    p_analyze.add_argument("--no-bootstrap", action="store_true",
+                           help="Skip resampling; point estimates only")
     p_analyze.add_argument("--against", metavar="PREV_SUMMARY",
                            help="Path to the previous wave's summary.json; adds a longitudinal score-shift table to summary.longitudinal (same personas.csv + same questions + same engine required)")
     p_analyze.set_defaults(func=cmd_analyze)
@@ -904,7 +1634,23 @@ def main() -> int:
     p_verify.add_argument("--strict", action="store_true", help="Exit 2 when the archive is incomplete")
     p_verify.set_defaults(func=cmd_verify)
 
+    p_study = sub.add_parser("study", help="Study envelope: many stimuli, one set of premises")
+    study_sub = p_study.add_subparsers(dest="study_command", required=True)
+
+    a = study_sub.add_parser("init", help="Create the study folder layout + study.json")
+    a.add_argument("--study-dir", required=True)
+    a.add_argument("--study-id", default="")
+    a.set_defaults(func=cmd_study_init)
+
+    a = study_sub.add_parser("check", help="Verify every stimulus shares one personas/questions/scoring set")
+    a.add_argument("--study-dir", required=True)
+    a.add_argument("--report", help="Default: <study-dir>/08_compare/study_check.json")
+    a.add_argument("--strict", action="store_true", help="Exit 2 when the study is blocked")
+    a.set_defaults(func=cmd_study_check)
+
     args = parser.parse_args()
+    if getattr(args, "no_bootstrap", False):
+        args.bootstrap = 0
     return args.func(args)
 
 

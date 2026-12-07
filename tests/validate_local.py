@@ -30,7 +30,8 @@ VALID_CATEGORY_IDS = {
 
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
-SCRIPTS = ["validate.py", "run_survey.py", "collect_interviews.py", "score_ssr.py", "run_store.py"]
+SCRIPTS = ["validate.py", "run_survey.py", "collect_interviews.py", "score_ssr.py",
+           "run_store.py", "compare_stimuli.py", "calibrate.py"]
 REMOVED = [
     "setup_" + "env.py", "pre" + "flight.py", "generate_" + "personas.py",
     "research_" + "personas.py", "make_" + "report.py", "compare_" + "concepts.py",
@@ -53,6 +54,10 @@ REQUIRED_SKILL_FILES = [
     "templates/concept_card.md",
     "templates/report.md",
     "templates/research_pack.example.json",
+    "templates/anchors/pricing-v2.json",
+    "templates/disclosure.json",
+    "templates/personas_meta.json",
+    "templates/calibration_baseline.example.json",
     "examples/product_concept_test.md",
     "examples/pricing_research.md",
     *[f"scripts/{name}" for name in SCRIPTS],

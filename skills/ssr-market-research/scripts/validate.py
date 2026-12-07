@@ -9,6 +9,8 @@ plan.json, so a study has exactly one contract.
     validate.py plan      four-question self-check + persona/question coverage
     validate.py quota     composition vs quota (percent-point deviations)
     validate.py compare   are two score files comparable?
+    validate.py triage    can AI answer each question at all (four states + veto codes)
+    validate.py anchors   does the ruler contain the measured thing, and does it run one way
 
 Everything reported here is deterministic: string membership, proportions,
 term coverage. It cannot judge whether a criterion really supports the
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import sys
@@ -61,6 +64,14 @@ CHI2_CRIT_05 = [3.84, 5.99, 7.81, 9.49, 11.07, 12.59, 14.07, 15.51, 16.92, 18.31
 
 def read_json(path: str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def read_personas(path: Optional[str]) -> List[Dict[str, str]]:
@@ -640,7 +651,9 @@ def gate_quota(personas: List[Dict[str, str]], quota: Dict[str, Any]) -> Dict[st
 # gate: compare
 # ---------------------------------------------------------------------------
 
-def gate_compare(scores: List[Dict[str, Any]]) -> Dict[str, Any]:
+def gate_compare(scores: List[Dict[str, Any]],
+                 personas: Optional[List[str]] = None,
+                 questions: Optional[List[str]] = None) -> Dict[str, Any]:
     errors: List[Dict[str, str]] = []
     for key, code in (("scale", "scale_mismatch"),
                       ("is_true_ssr", "backend_mismatch"),
@@ -650,7 +663,337 @@ def gate_compare(scores: List[Dict[str, Any]]) -> Dict[str, Any]:
             errors.append(issue(code, "error", key,
                                 f"不同版本用了不同的 {key}：{'、'.join(sorted(values))}。",
                                 "用同一套设置重算所有版本。"))
+
+    # 人设库与问题清单必须是同一份。比 sha256 而不是比行数：改一个人设的年龄，
+    # 行数不变，但两波已经不是同一批人了，分数差里就混进了人员变化。
+    for flag, files, code, label in (("personas", personas, "personas_mismatch", "人设库"),
+                                     ("questions", questions, "questions_mismatch", "问题清单")):
+        if not files:
+            continue
+        if len(files) != len(scores):
+            raise SystemExit(f"--{flag} needs one file per --scores entry "
+                             f"({len(files)} vs {len(scores)})")
+        hashes = []
+        for path in files:
+            try:
+                hashes.append(sha256_of(Path(path)))
+            except OSError as exc:
+                raise SystemExit(f"cannot read {path}: {exc}")
+        if len(set(hashes)) > 1:
+            errors.append(issue(code, "error", flag,
+                                f"{label}不一致：{len(set(hashes))} 个不同版本，"
+                                "跨版本比较混进了人员/问法变化。",
+                                "用同一份文件重跑所有版本（study 的做法是一个 study 共用一份）。"))
     return pack(errors, [], "compare", {"n_files": len(scores)})
+
+
+# ---------------------------------------------------------------------------
+# gate: triage（题级可模拟性）
+# ---------------------------------------------------------------------------
+
+SIMULATABILITY = ("可模拟", "需校准", "不可模拟", "结构性禁区")
+
+# 否决码不看总分，命中即判禁区。这一组是本项目的，不是拟衡原文的照抄：
+# 每条都对应一次真实会出错的情形。
+VETO_CODES: Dict[str, str] = {
+    "V1_真实经历": "问「当时为什么买/没买」，需要真实发生过的经历，合成回答只能编。",
+    "V2_未来具体值": "问具体的未来时间点或金额点数，模型会给一个像真的假数字。",
+    "V3_内部信息": "问竞品内部定价/渠道政策/未公开规划，受访者不可能知道。",
+    "V4_敏感属性": "要求推断或暴露健康、宗教、性取向等敏感属性。",
+    "V5_语料空白": "目标人群或品类在公开语料里几乎不存在，模型无据可依。",
+    "V6_合规风险": "涉及医疗、法务、金融建议等需要持证判断的内容。",
+}
+
+
+def gate_triage(questions: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Every question must declare whether AI can answer it at all.
+
+    Mechanical on purpose: it checks that the judgement was made and is
+    internally consistent, not whether the judgement is right.
+    """
+    errors: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = []
+    if not isinstance(questions, dict):
+        return pack([issue("questions_missing", "error", "questions",
+                           "缺少问题清单，无法分诊。", "先写 questions.json。")], [], "triage", {})
+    items = questions.get("questions") or questions.get("core") or []
+    if not isinstance(items, list) or not items:
+        return pack([issue("questions_empty", "error", "questions",
+                           "问题清单为空。", "至少写 1 道题。")], [], "triage", {})
+
+    counts = {state: 0 for state in SIMULATABILITY}
+    to_human: List[str] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, str):
+            qid, state, text = f"q{idx + 1}", "", item
+        elif isinstance(item, dict):
+            qid = str(item.get("qid") or f"q{idx + 1}")
+            state = str(item.get("simulatability") or "").strip()
+            text = str(item.get("text") or "")
+        else:
+            errors.append(issue("question_not_object", "error", f"questions[{idx}]",
+                                "题目既不是字符串也不是对象。", "改成 {qid,text,simulatability}。"))
+            continue
+        where = f"questions/{qid}"
+        if not text.strip():
+            errors.append(issue("empty_question", "error", where, "题干为空。", "补题干。"))
+        if not state:
+            errors.append(issue("simulatability_missing", "error", where,
+                                f"「{text[:20]}」没有标注可模拟性。",
+                                "四态之一：" + " / ".join(SIMULATABILITY)))
+            continue
+        if state not in SIMULATABILITY:
+            errors.append(issue("simulatability_invalid", "error", where,
+                                f"未知状态「{state}」。", "只允许：" + " / ".join(SIMULATABILITY)))
+            continue
+        counts[state] += 1
+        veto = []
+        if isinstance(item, dict):
+            raw = item.get("veto") or []
+            veto = [str(v) for v in (raw if isinstance(raw, list) else [raw]) if str(v).strip()]
+        unknown = [v for v in veto if v not in VETO_CODES]
+        if unknown:
+            errors.append(issue("veto_code_unknown", "error", where,
+                                f"未知否决码：{'、'.join(unknown)}。",
+                                "只用已登记的：" + " / ".join(VETO_CODES)))
+        if state == "结构性禁区":
+            if not veto:
+                errors.append(issue("veto_code_missing", "error", where,
+                                    "判为结构性禁区却没有写否决码。", "补 veto 字段。"))
+            else:
+                errors.append(issue("structural_veto", "error", where,
+                                    "本题命中否决项（" + "、".join(veto) + "），整份问卷不能只交给 AI。",
+                                    "把这题转真人，或删掉它。"))
+            to_human.append(qid)
+        elif veto:
+            errors.append(issue("veto_state_mismatch", "error", where,
+                                "写了否决码却没判禁区。", "状态改结构性禁区，或删掉否决码。"))
+        if state == "不可模拟":
+            to_human.append(qid)
+        if state in ("可模拟", "需校准") and isinstance(item, dict) \
+                and not str(item.get("evidence") or "").strip():
+            warnings.append(issue("triage_without_evidence", "warning", where,
+                                  "没写判定依据（语料密度/问题结构/后果）。",
+                                  "补一句 evidence，报告要引用它。"))
+
+    coverage = {
+        "n_questions": len(items),
+        "by_state": counts,
+        "to_human": to_human,
+        "simulatable_share": round(counts["可模拟"] / len(items), 4),
+    }
+    if counts["结构性禁区"]:
+        warnings.append(issue("blocked_by_veto", "warning", "triage",
+                              "存在结构性禁区题，本次只能对剩余题目出合成结论。",
+                              "报告须逐题列出去向。"))
+    if counts["不可模拟"]:
+        warnings.append(issue("unmodellable_present", "warning", "triage",
+                              f"{counts['不可模拟']} 道题不可模拟，须转真人。",
+                              "不要用合成答案填空。"))
+    report = pack(errors, warnings, "triage", coverage)
+    report["veto_codes"] = VETO_CODES
+    report["states"] = list(SIMULATABILITY)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# gate: anchors（锚定句体检）
+# ---------------------------------------------------------------------------
+
+ANCHOR_FORBIDDEN = ("价格", "价钱", "单价", "总价", "报价", "定价", "售价", "涨价", "降价",
+                    "特价", "性价比", "便宜", "贵", "预算", "划算", "折扣", "优惠", "品牌")
+# 光靠字面词不够："1400 元" 写成 "一千四" 或 "¥1400" 一样是被测物进了尺子。
+ANCHOR_FORBIDDEN_PATTERNS = (r"\d\s*元", r"[¥￥$]", r"\d+\s*(?:块|万|千)")
+ANCHOR_MAX_CHARS = 40
+MIDPOINT_INTENSIFIERS = ("非常", "极其", "完全", "绝对", "一定", "毫不", "丝毫不", "强烈")
+
+
+def _intensifiers_in(text: str) -> List[str]:
+    """Intensifiers that actually intensify, i.e. not negated by a preceding 不/没.
+
+    "不一定" is a hedge, not an intensity marker — a perfectly good midpoint.
+    A plain substring test flagged it as `midpoint_not_neutral`, so the gate
+    rejected the most natural neutral wording.
+    """
+    hits: List[str] = []
+    for word in MIDPOINT_INTENSIFIERS:
+        start = text.find(word)
+        while start >= 0:
+            if start == 0 or text[start - 1] not in "不没别":
+                hits.append(word)
+                break
+            start = text.find(word, start + 1)
+    return hits
+
+# 单调性词梯：0 = 最不接受 … 4 = 最能接受。按句中**最早出现**的标记判档
+# （中文的情态词在前：我/大概/说不好/完全），同位置取最长，避免 "说不好能不能接受"
+# 被后面的 "能接受" 抢走。
+TIER_MARKERS: Tuple[Tuple[int, Tuple[str, ...]], ...] = (
+    (4, ("毫不犹豫", "非常公道", "完全公道", "明显更好", "好得多", "很乐意", "完全能接受",
+         "完全接受", "肯定会", "一定选", "直接选", "主动向", "主动推荐", "毫不犹豫地")),
+    (3, ("大概能接受", "应该能接受", "比较公道", "倾向于选", "倾向于接受", "略好", "好一些",
+         "可以接受", "愿意", "推荐")),
+    (2, ("说不好", "拿不定", "看情况", "再想一想", "也就", "算中等", "中等", "不一定",
+         "差不多", "如实说")),
+    (1, ("不太", "有点不", "略差", "差一些", "大概不会", "倾向于放弃", "不会主动", "不会主",
+         "不会接受", "不会考虑")),
+    (0, ("完全不能", "完全不接受", "完全接受不了", "不能接受", "绝不能", "根本不会",
+         "肯定不会", "绝对不会", "直接放弃", "明显更差", "差得多", "明显不公平",
+         "非常不公平", "别选", "不会为")),
+)
+
+
+def anchor_tier(sentence: str) -> Optional[int]:
+    """Ordinal tier 0-4 of one anchor sentence, or None if unreadable.
+
+    This is a *wording* check, not a semantic one: it reads the degree words a
+    human wrote, and says "I cannot read the direction" when there are none.
+    That limit is reported, never papered over.
+    """
+    text = str(sentence or "")
+    best: Optional[Tuple[int, int, int]] = None   # (start, -len, tier)
+    for tier, markers in TIER_MARKERS:
+        for marker in markers:
+            start = text.find(marker)
+            if start < 0:
+                continue
+            key = (start, -len(marker), tier)
+            if best is None or key[:2] < best[:2]:
+                best = key
+    return None if best is None else best[2]
+
+
+def _bigrams(text: str) -> set:
+    text = "".join(str(text or "").split())
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _cosine(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / (len(a) ** 0.5 * len(b) ** 0.5)
+
+
+def anchor_monotonicity(sentences: List[str]) -> Dict[str, Any]:
+    """Two independent signals on the same five sentences.
+
+    direction : the degree-word ladder must read strictly 0->4 (or it is
+                reversed, or unreadable, or scrambled).
+    banding   : adjacent anchors must share more surface than distant ones —
+                if every pair looks equally similar, the five sentences are not
+                one axis with five stops. Character-bigram overlap is a weak
+                proxy, so this only ever warns.
+    """
+    tiers = [anchor_tier(s) for s in sentences]
+    readable = all(t is not None for t in tiers)
+    increasing = readable and all(tiers[i] < tiers[i + 1] for i in range(4))  # type: ignore[operator]
+    decreasing = readable and all(tiers[i] > tiers[i + 1] for i in range(4))  # type: ignore[operator]
+
+    sims = [[_cosine(_bigrams(a), _bigrams(b)) for b in sentences] for a in sentences]
+    adjacent = [sims[i][i + 1] for i in range(4)]
+    distant = [sims[i][i + 2] for i in range(3)] + [sims[0][4]]
+    adj_mean = round(sum(adjacent) / len(adjacent), 4) if adjacent else None
+    far_mean = round(sum(distant) / len(distant), 4) if distant else None
+    banded = None if adj_mean is None or far_mean is None else bool(adj_mean > far_mean)
+
+    if decreasing:
+        verdict, detail = "reversed", "词梯 5→1：这组尺子方向反了，分数会整体倒挂。"
+    elif increasing:
+        verdict, detail = "ok", "词梯 1→5 单调。"
+    elif readable:
+        verdict, detail = "unordered", "词梯不是单调序列：五句不在同一根轴上。"
+    else:
+        verdict, detail = "direction_unreadable", "读不出版本方向（没有可识别的程度词）。"
+    return {
+        "verdict": verdict, "detail": detail, "tiers": tiers,
+        "readable": readable, "banded": banded,
+        "adjacent_similarity": adj_mean, "distant_similarity": far_mean,
+        "method": "degree_ladder + char_bigram_banding",
+    }
+
+
+def gate_anchors(obj: Any, forbid: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Lint an anchor set: the ruler must not contain what it measures, and it
+    must run one way.
+    """
+    forbid_terms = list(ANCHOR_FORBIDDEN if forbid is None else forbid)
+    errors: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = []
+    if not isinstance(obj, dict):
+        return pack([issue("anchors_not_object", "error", "anchors",
+                           "锚定文件必须是对象（含 sets）。", "改成 {\"scale_label\":…,\"sets\":{…}}。")],
+                    [], "anchors", {})
+    sets = obj.get("sets")
+    if not isinstance(sets, dict) or len(sets) < 4:
+        errors.append(issue("too_few_sets", "error", "sets",
+                            f"只有 {len(sets) if isinstance(sets, dict) else 0} 组锚定，SSR 至少要 4 组。",
+                            "补到 4 组以上，每组 5 档。"))
+        sets = sets if isinstance(sets, dict) else {}
+    monotone_sets: Dict[str, Any] = {}
+    for set_id, sentences in sets.items():
+        where = f"sets/{set_id}"
+        if not isinstance(sentences, list) or len(sentences) != 5:
+            errors.append(issue("set_size", "error", where,
+                                "每组的档位数不是 5。", "补齐 5 档。"))
+            continue
+        if len({s.strip() for s in sentences if isinstance(s, str)}) < 5:
+            errors.append(issue("set_duplicates", "error", where,
+                                "组内有重复档位，重复档无法区分相邻等级。", "改成 5 句不同的表述。"))
+        for point, sentence in enumerate(sentences, start=1):
+            text = str(sentence or "")
+            if not text.strip():
+                errors.append(issue("empty_anchor", "error", f"{where}/{point}",
+                                    "空档位。", "补一句。")); continue
+            hit = [t for t in forbid_terms if t and t in text]
+            hit += [p for p in ANCHOR_FORBIDDEN_PATTERNS if re.search(p, text)]
+            if hit:
+                errors.append(issue("anchor_mentions_measured", "error", f"{where}/{point}",
+                                    f"锚定句含被测词「{'、'.join(hit)}」：{text}",
+                                    "换成与品类无关、不含价格/品牌的表述。"))
+            if len(text) > ANCHOR_MAX_CHARS:
+                warnings.append(issue("anchor_too_long", "warning", f"{where}/{point}",
+                                      f"锚定句 {len(text)} 字，偏长，不像口语。", "压到 20 字内。"))
+            if point == 3:
+                strong = _intensifiers_in(text)
+                if strong:
+                    errors.append(issue("midpoint_not_neutral", "error", f"{where}/{point}",
+                                        f"中点含强度词「{'、'.join(strong)}」：{text}",
+                                        "中点要真中性，否则 1-5 的刻度不对称。"))
+        mono = anchor_monotonicity([str(s or "") for s in sentences])
+        monotone_sets[set_id] = mono
+        if mono["verdict"] == "reversed":
+            errors.append(issue("anchor_reversed", "error", where,
+                                f"{mono['detail']}词梯读作 {mono['tiers']}",
+                                "把这一组五句倒过来写（第 1 档必须是最不能接受那一句）。"))
+        elif mono["verdict"] == "unordered":
+            errors.append(issue("anchor_unordered", "error", where,
+                                f"{mono['detail']}词梯读作 {mono['tiers']}",
+                                "同一组只能沿一根轴走：轻→重、否→肯，不要中途换维度。"))
+        elif mono["verdict"] == "direction_unreadable":
+            warnings.append(issue("anchor_direction_unreadable", "warning", where,
+                                  "五句里没有可识别的程度词，方向只能靠人判。",
+                                  "改成带明确程度词的表述（完全不/大概不/说不好/大概/非常），"
+                                  "或改用镜像测试人工确认。"))
+        elif mono["adjacent_similarity"] is not None and mono["adjacent_similarity"] < 0.2:
+            warnings.append(issue("anchor_band_flat", "warning", where,
+                                  f"相邻两档字面几乎不重合（{mono['adjacent_similarity']}），"
+                                  "五句可能不是在写同一个构念。",
+                                  "用同一句式只改程度词，读完确认像同一个人在回答同一件事。"))
+        if mono["tiers"] and None not in mono["tiers"] and \
+                len(set(mono["tiers"])) < 5:
+            warnings.append(issue("anchor_tier_collision", "warning", where,
+                                  f"两档读成了同一个强度 {mono['tiers']}，相邻档可能分不开。",
+                                  "换一组程度词，让五档各有其词。"))
+    report = pack(errors, warnings, "anchors",
+                  {"n_sets": len(sets), "forbidden_terms": forbid_terms,
+                   "monotonicity": "checked" if monotone_sets else "no_sets",
+                   "monotonicity_by_set": {k: v["verdict"] for k, v in monotone_sets.items()}})
+    report["monotonicity"] = monotone_sets
+    report["note"] = ("单调性用两路弱信号查：程度词梯（能判方向、能判倒挂）+ 字面梯度（只做提示）。"
+                      "两路都读不出来的组会明确标 direction_unreadable，"
+                      "脚本不假装它查过语义强度：刻度是否等距、锚定句是否真的被同一个人读成 1-5，"
+                      "要靠真人镜像测试。")
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +1054,20 @@ def main() -> int:
 
     a = sub.add_parser("compare", help="are score files comparable")
     a.add_argument("--scores", nargs="+", required=True)
+    a.add_argument("--personas", nargs="+", help="One personas.csv per score file; sha256 must match")
+    a.add_argument("--questions", nargs="+", help="One questions.json per score file; sha256 must match")
+    a.add_argument("--report")
+    a.add_argument("--strict", action="store_true")
+
+    a = sub.add_parser("triage", help="question-level simulatability + veto codes")
+    a.add_argument("--questions", required=True)
+    a.add_argument("--report")
+    a.add_argument("--strict", action="store_true")
+
+    a = sub.add_parser("anchors", help="anchor-set lint (forbidden terms / size / midpoint)")
+    a.add_argument("--file", required=True, help="JSON with {scale_label, sets:{id:[5 sentences]}}")
+    a.add_argument("--forbid", help="Comma separated terms the anchors must not contain; "
+                                    "default: " + ",".join(ANCHOR_FORBIDDEN))
     a.add_argument("--report")
     a.add_argument("--strict", action="store_true")
 
@@ -723,8 +1080,13 @@ def main() -> int:
         report = gate_questions(normalize_questions(read_json(args.questions)), plan)
     elif args.gate == "quota":
         report = gate_quota(read_personas(args.personas), read_json(args.quota))
+    elif args.gate == "triage":
+        report = gate_triage(normalize_questions(read_json(args.questions)))
+    elif args.gate == "anchors":
+        forbid = None if not args.forbid else [t.strip() for t in args.forbid.split(",") if t.strip()]
+        report = gate_anchors(read_json(args.file), forbid)
     else:
-        report = gate_compare([read_json(p) for p in args.scores])
+        report = gate_compare([read_json(p) for p in args.scores], args.personas, args.questions)
     return emit(report, getattr(args, "report", None), args.strict)
 
 

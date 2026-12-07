@@ -98,7 +98,7 @@ python $S/score_ssr.py \
   --out "$A/05_scores/scores.json" --backend local --strict --allow-download
 
 # 7) 统计事实 → 抽检 → 定性 → 报告 → 校验
-python $S/run_store.py analyze --run-dir "$A" --dims archetype,income,role --bootstrap 200
+python $S/run_store.py analyze --run-dir "$A" --dims archetype,income,role
 #    Agent 抽检 3+ 条回答写 06_analysis/quality_review.md
 #    Agent 读 summary.json + responses.json 写 06_analysis/qualitative.md
 #    Agent 按 templates/report.md 写 07_report/report.md（含"人设库回流"一节 +

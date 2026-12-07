@@ -1,6 +1,7 @@
 # 架构改造计划 · 补一层，不是加几条
 
-> 状态：**计划稿，未实施。** 管线代码一行未改。五项口径已于 2026-12-07 拍板（见第九节）。
+> 状态：**P0 / P1 / P2 已实施**（2026-12-07 首轮，同日补齐 P2 的四项缺口）。实施记录见第十一节；
+> 剩下唯一没做的是「真人基准数据」，那不是代码能解决的，落在第十节与 `AGENTS.md` 偏差表里。
 > 依据：`AGENTS.md` 的两条根规则、与拟衡（`niheng-synthetic-respondent-research`）的逐维对照、以及 66 那一轮与 10 档定价的实际教训。
 
 ---
@@ -174,7 +175,7 @@ study 目录与 `study check`、`compare_stimuli.py`、`calibrate.py`，以及 `
 
 ## 八、风险（会让人不舒服的那几条）
 
-1. **区间会变宽，历史结论会降级。** 整簇重抽后通常宽 1.5–2.5 倍。以前写「差异明显」的组合，可能只剩「同档」。这是修正，不是退步——但必须在报告里写明「本次口径已修正」，不能让旧结论与新结论混着看。
+1. **区间会变宽，历史结论会降级。** 整簇重抽后通常宽 1.5–2.5 倍；人设不足 10 个时还要再按 t 放大（`k=2` 会宽到贴满量表），`k=1` 干脆没有区间。以前写「差异明显」的组合，可能只剩「同档」。这是修正，不是退步——但必须在报告里写明「本次口径已修正」，不能让旧结论与新结论混着看。
 2. **66 那一轮会被重新判为「不可排序」。** 这是它应有的判定。把它登记成 `cases/case-001`，记录当时的合成分数、实际结果、偏差方向。**它只能算出方向性偏差，算不出达成率**——达成率需要 ≥2 个方案的排序对照。
 3. **`m=2` 时 ρ 估不稳。** 需要 `m ≥ 3`，否则退化到假设值并标 `assumed`。不要假装估出来了。
 4. **study 层会让「加个方案顺便改个人设」变麻烦**：改了人设，`study check` 直接拒绝。这是特性不是缺陷，但要在 `SKILL.md` 写清楚。
@@ -189,8 +190,10 @@ study 目录与 `study check`、`compare_stimuli.py`、`calibrate.py`，以及 `
 |---|---|---|
 | 达成率门槛 | **0.70** 以下不许出分值结论 | 决定多少项目会被降级为「仅方向」 |
 | ρ 默认 | 有 `m ≥ 3` 就按数据估，否则 **0.7** | 决定区间宽度 |
-| 可检测差异 `mdd` | `1.96·√2·SD/√n_eff` | 决定「能否排序」 |
+| 可检测差异 `mdd` | `crit·√2·SD/√n_eff`，`crit` 见下一行 | 决定「能否排序」 |
+| 区间关键值 `crit` | `k ≥ 10` 用 **1.96**；`2 ≤ k < 10` 用 **t(k-1)** | 少簇时 `mdd` 与 `ci95` 一起放大，避免「区间用 t、mdd 用 z」自相矛盾 |
 | 单元格最小独立人设 | **30** | 决定分群结论能不能写 |
+| 纯分位区间最小簇数 | **10**（与 `P(rank1)` 的 10 人门槛对齐） | `k=1` 不给区间；`2–9` 放大 |
 | 排名三档 | **0.90 / 0.70** | 决定「第一名会不会换人」怎么写 |
 
 ---
@@ -210,3 +213,76 @@ study 目录与 `study check`、`compare_stimuli.py`、`calibrate.py`，以及 `
 ## 附：一句话
 
 P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因为补层的前提是区间别再骗人。**
+
+---
+
+## 十一、实施记录（2026-12-07）
+
+### 已做
+
+| 构件 | 落点 | 关键决定 |
+|---|---|---|
+| 整簇自举 + `n_eff`/`deff`/`ρ`/`mdd` | `run_store.py` `cluster_bootstrap_ci` / `estimate_rho` | 默认开启（`--no-bootstrap` 可关）；ρ 在「≥5 簇且每人 ≥3 轮」时按一元随机效应估计，否则 `assumed 0.7`；`summary.bootstrap` 保留为 `uncertainty` 的旧键别名 |
+| 分群门槛 | `run_store.py` `MIN_SEGMENT_PERSONAS=30` | 按独立人设算；`segments[*].n_personas` 新增，`ci95` 保留旧键 |
+| 「同一批人设」校验 | `validate.py compare --personas/--questions` | 比 sha256 不比行数；`summary.contract` 记下四项指纹 |
+| study 层 | `run_store.py study init/check` | 一个 stimulus 必须有一个 run 目录；`shared` 首次校验通过后回填，之后被改即阻断 |
+| 跨方案统计 | `compare_stimuli.py` | **配对**整簇重抽（同一批人同时评价所有方案）；三态闸门 `rankable/head_only/no_ranking`；极差 ≤ `mdd` 直接 `no_ranking` |
+| 校准层 | `calibrate.py` | 四指标 + `ceiling.source` 二值 + 70/30 留出 + 五态（含 `未校准`） |
+| 题级分诊 | `validate.py triage` | 四态 + 6 个否决码，命中即阻断；**做成独立关卡而不是给 `questions` 加必填字段**（见下） |
+| 锚定体检 | `validate.py anchors` + `templates/anchors/pricing-v2.json` | 违规词 + 数字即错；单调性用程度词梯 + 二元组相似度做（见下节「同日补齐」）。lint 一上来就把 v2 的第 5 组判成 `anchor_unordered`，那组确实方向含糊，已重写为 `choice_stance` |
+
+### 与计划的偏离（都是为了避免破坏已归档 run）
+
+1. **分诊做成独立关卡，不是 `questions[].simulatability` 必填。** 计划原写"必填 + 否决项检查进 questions 关卡"。但那样会让所有历史 `questions.json` 在升级后过不了 `validate.py questions`，违反改动硬线 1（不破坏已归档 run）。改成 `validate.py triage` 单独跑，旧档案不受影响，新研究由 `SKILL.md` 强制先跑。
+2. **内置 `pricing` 的默认锚定已换成 v2，旧四组降级为 `pricing-v1`。** 首轮只加了 `pricing-v2.json` + lint，默认仍走 v1、要求新研究显式 `--scale custom`。第二轮审查判这不够：默认路径本身就是错的尺子，靠"记得改用 custom"挡不住任何人，而且默认尺子过不了自家闸门。现在 `--scale pricing` = v2 五组（id `builtin-pricing-v2`），`pricing-v1`（含价格词的旧四组，id `builtin-pricing-v1`）保留只为复现旧档案；两者 id 与哈希都不同，混档会被 `study check` 拦下。历史档案不受影响——它们的 `scores.json` 已经算好了。
+3. **study 不单独成脚本**，按计划做成 `run_store.py` 的子命令（推论 C）。实际新增 2 个脚本，与计划一致。
+4. **`calibrate.py` 多了 `未校准` 状态。** 计划只列四态，但"概念太少算不出 ρ"不等于"不通过"；合并两者会让报告说谎。已在 `AGENTS.md` 口径规则里登记为第五态。
+
+### 同日补齐（原计划列为「后补」的四项）
+
+上一轮 P2 只做了分诊与锚定体检的一半，单调性、披露、来源分级、`measured` 天花板四项按计划「留在偏差表」。
+后来判定这四项不是锦上添花——它们各自堵一个"报告会说谎"的口子，于是补做：
+
+| 原缺口 | 落点 | 补的是什么 |
+|---|---|---|
+| 锚定五档单调性 | `validate.py` `anchor_monotonicity()` | 两路离线弱信号：**程度词梯**（最早出现者定档 0–4，要求严格递增）+ **字二元组**相邻/远距相似度（仅作提示）。四态判定 `ok / reversed（阻断） / unordered（阻断） / direction_unreadable（警告）`，另有 `anchor_band_flat`、`anchor_tier_collision` 两条警告。不引入任何外部依赖，也不假装做嵌入 |
+| 披露六要素 + 具名复核人 | `run_store.py` `check_disclosure()` + `templates/disclosure.json` | 六要素（合成标注/人设来源/量表/锚定集/校准状态/局限）+ 具名复核人；与 `scores.json`、`run.json`、`personas_meta.json` 逐项**对账**，不是只看有没有填。复核人写占位词（待定/TBD/无/我/agent）即阻断 |
+| 人设来源 A/B/C | `run_store.py` `PERSONA_GRADES` + `templates/personas_meta.json` | A 真实记录 / B 分布对齐构造 / C 纯合成，缺省按 `unknown`→当作 C 处理并警告。C 与 `unknown` **禁止**在报告里声称代表性（正则拦「具有代表性/代表目标人群/普遍如此/典型样本」） |
+| `measured` 天花板可达 | `calibrate.py` `check_provenance()` + `templates/calibration_baseline.example.json` | 不是伪造数据换可达，而是把「可验证、不可伪造的路径」做全：基准必须带 `source/method/n_human≥20/collected_at/reviewed_by`，示例文件带 `synthetic_example:true` 被硬拒；达成率改用留出集为闸门依据；`attainment > 1.0` 判**降级**而不是通过 |
+
+**关键决定（做法上的，不是数量上的）：**
+
+- **旧档案不被追溯性判死。** 披露做成 `run.json.disclosure_required` 开关（`cmd_init` 新档案默认 `true`），
+  历史 run 没有这个键就跳过披露关卡——否则升级一次脚本，过去所有报告全变红。"会让旧报告失败"不是不做的理由，
+  是必须做成 opt-in 的理由。
+- **锚定集 id 不可信，所以要哈希。** `anchor_set_id` 是手打的，可能写错或改内容不改名。
+  `score_ssr.py` 现在同时算 `anchor_sha256`，`study check` 拿 id + hash 一起比。尺子被改过一个字就要失败。
+- **`measured` 的可达性来自「可追溯」而不是「可填写」。** 没有真人数据时，正确的行为是**仍然不可达**，
+  并明确说出缺哪一项（`missing_metrics` 会列出 `provenance.*` 的具体字段名）。
+- **`--bootstrap 1` 不再崩。** 审查时发现 `cluster_bootstrap_ci` 对小样本返回 `None`，而 `cmd_analyze`
+  无条件索引 `ci95`，直接 `TypeError`。改为把正数抬到 200 下限，并把调用点改成 `(uncertainty or {}).get("ci95")`。
+- **「整簇重抽修好了区间」这句话在 k=2 时是错的。** 这是审查中最该改却没改的一处：`k` 个簇的重抽均值只落在有限个支撑点上
+  （`k=1` 只有 1 个、`k=2` 只有 3 个），分位区间的真实覆盖率远低于名义 95%，簇数本身的信息量不是重抽能造出来的。
+  现在的做法是分档：`k=1` 返回 `ci95: null`（`ci_method=no_ci`，一个簇的重抽等于没重抽，此前给出 `[m,m]` 是假精度）；
+  `2≤k<10` 按 `t(k-1)/z` 放大半宽并保留 `ci95_boot_only`；`k≥10` 才是纯分位区间。`mdd` 用同一个 `crit`，
+  `compare_stimuli.py` 的 `pair_mdd` 取两方案里较少的簇数——否则同一个文件里区间用 t、`mdd` 用 z，两条结论会打架。
+- **旧尺子该被判死就判死。** 拿新的锚定 lint 跑旧四组（现名 `pricing-v1`）：18 处被测词违规（`贵/划算/预算/价` 进了尺子）
+  + 4 组 `direction_unreadable`，`--strict` 下 rc=2。它没有"因为只查违规词就静默通过"。
+  第二轮审查后这条从"文档里劝人别用"变成"改默认值"：`--scale pricing` 现在就是 v2，默认路径自己过闸门。
+
+### 第二轮审查（同日，逐条修掉的）
+
+| 问题 | 症状 | 修法 |
+|---|---|---|
+| 空方案让 `compare_stimuli.py` 崩 | `scores.json.responses` 为空 → 整簇重抽返回 `None` → 索引 `boot["n"]` 抛 `TypeError` | `check_study` 先判「responses 为空」并阻断；`compare_stimuli` 再兜一层 `boot is None`，报人话不打堆栈 |
+| 只给排序的真人基准走不通 | 文档写 `{id, mean\|rank}` 二选一，实际 `load_concepts` 只映射 `rank_point`，下游读 `rank` → 永远 `SystemExit` | 评分侧把 `rank_point` 映成 `rank`；rank-only 基准现在能算出 ρ，天花板仍是 `assumed`（没有重测就没有 measured） |
+| 默认尺子过不了自家闸门 | `--scale pricing` 仍是含价格词的四组，而 `pricing-v2` 只是模板 | 默认换 v2、旧四组改名 `pricing-v1`；并加测试断言"默认尺子必须零错通过 lint、且与模板逐字相同" |
+| 混档可能悄悄过关 | 一档有 `anchor_sha256`、另一档没有（旧版评分）时，`shared` 只剩一个值，校验通过 | 有哈希与无哈希混在一起 → 阻断；`anchor_set_id` 的取值改为与 `contract_fingerprint` 同源（`run.json` 没写就退到评分实跑值） |
+| 自定义锚定的哈希按字节算 | 只改缩进就被判"换尺子"，报错信息指向一个不存在的问题 | 两条路都改成**内容哈希**（`sort_keys` 后的 `sets`），改字才变 |
+| 中性中点被误判 | `不一定` 含"一定"，被 `midpoint_not_neutral` 拦下 | 强度词前面是 `不/没/别` 时不算强度；`我完全不接受` 之类照旧拦 |
+| 旧档案被追溯判"声称代表性" | 该检查没跟 `disclosure_required` 开关走，老报告升级后变红 | 与披露其余部分一致：只对新档案生效，旧档案保留历史措辞 |
+
+### 仍然没做（不是代码能解决的）
+
+- **真人基准**：本机没有任何真人数据，`calibrate.py` 只能跑 `assumed_0.85`，报告只能写「未校准」。
+  机制已备好（见第十节与 `references/HUMAN_VALIDATION.md` 的采集顺序），缺的是 30–50 份真人排序。

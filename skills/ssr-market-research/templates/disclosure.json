@@ -1,0 +1,28 @@
+{
+  "_README": "复制到 01_brief/disclosure.json 再逐项填。六项 + 复核人缺一项，verify 就判档案未完成。值不许留空：空着等于没披露。",
+  "synthetic": true,
+  "model": {
+    "name": "驱动访谈的模型名（不是评分用的嵌入模型）",
+    "version": "具体版本或快照日期",
+    "run_at": "2026-12-07"
+  },
+  "persona_source": {
+    "grade": "A / B / C 三选一，必须与 02_personas/personas_meta.json 的 grade 一致",
+    "n_personas": 30,
+    "basis": "这批人设的来源依据（真实名单 / 对齐哪份统计 / 纯合成）"
+  },
+  "questions_ref": "01_brief/questions.json",
+  "scale": {
+    "name": "量表名，必须与 scores.json 的 scale 一致",
+    "anchor_set_id": "锚定集 id，必须与 00_meta/run.json 或 05_scores/scores.json 里记录的实跑 id 一致"
+  },
+  "calibration": {
+    "status": "measured / assumed / none 三选一；写 measured 就必须有 09_calibration/calibration.json 且天花板是实测",
+    "ref": "09_calibration/calibration.json 或空"
+  },
+  "reviewer": {
+    "name": "真实复核人姓名（不能写待定 / TBD / 无）",
+    "role": "复核人的角色，例如 研究负责人",
+    "reviewed_at": "2026-12-07"
+  }
+}

@@ -13,15 +13,17 @@ plan.json（我写 + 机械自检）→ 研究简报（任何对象）→ 人设
 → 汇总体检 → SSR 语义评分 → 统计事实 → 定性分析 → 报告 → 档案校验
 ```
 
-**只有 5 个脚本**，各守一件我做不稳的事：
+**只有 7 个脚本**，各守一件我做不稳的事（前 5 个是单次 run 的执行层，后 2 个只在多方案 study 里出现）：
 
 | 脚本 | 守什么 |
 |---|---|
-| `validate.py` | 唯一的机械关卡：四问自检、判据覆盖、配额偏差、分数可比性 |
+| `validate.py` | 唯一的机械关卡：四问自检、判据覆盖、配额偏差、分数可比性、**题级分诊**、**锚定体检** |
 | `run_survey.py` | 一人一份任务文件的扇出与隔离；50–100 人时我容易漏人、串资料 |
 | `collect_interviews.py` | 合流 + 硬拦截：缺失、空答、纯数字、占位、跨人设复制、多轮换措辞；回填逐题 `qa` 并生成 `qa_matrix.csv` |
 | `score_ssr.py` | embedding + SSR 公式；向量与数值不能由我"估" |
-| `run_store.py` | `init` 建档案、`analyze` 算统计事实、`verify` 查完整性 + sha256 + 打包 |
+| `run_store.py` | `init` 建档案、`analyze` 算统计事实、`verify` 查完整性 + sha256 + 打包、`study init/check` 管多方案 |
+| `compare_stimuli.py` | 跨方案：配对整簇重抽、`P(rank1)`、`mdd`、排名三态判定 |
+| `calibrate.py` | 合成 vs 真人：达成率 / Spearman / KS / MAPE + 偏差方向 / 留出 |
 
 人设、问法、研究 brief、定性分析、报告由我做。脚本不替我设计调研。
 
@@ -47,7 +49,7 @@ plan.json（我写 + 机械自检）→ 研究简报（任何对象）→ 人设
 |---|---|
 | 交互模式 | 完整走 10 步（含建档案与归档），每个决策点先向用户确认 |
 | 快速模式 | 一句话描述 + 20–30 人、单轮、轻量模型，只用于练手和流程验证 |
-| 对比模式 | 2–4 个版本，**同一批人设 CSV、同一套问法、同一份资料、同一评分内核** |
+| 对比模式 | 2–4 个版本，**同一批人设 CSV、同一套问法、同一份资料、同一评分内核**，放进一个 study 里用 `compare_stimuli` 统一算 |
 
 三种模式都必须有 `plan.json` 与 `plan_check.json`——快速模式可以写得很短，但归档 `verify --strict` 会查这两份文件。
 
@@ -83,7 +85,7 @@ python $S/run_store.py init \
   --price "800-1500元/平方米" --replicates 2
 ```
 
-`--research-type` 只作标签，不影响问法。建好后研究简报写进 `$RUN/01_brief/brief.md`，问题清单写进 `$RUN/01_brief/questions.json`，人设写进 `$RUN/02_personas/personas.csv`。已有现成文件时才用 `--brief` / `--personas` 复制进来。
+`--research-type` 只作标签，不影响问法。建好后研究简报写进 `$RUN/01_brief/brief.md`，问题清单写进 `$RUN/01_brief/questions.json`，人设写进 `$RUN/02_personas/personas.csv`（同时在 `02_personas/personas_meta.json` 声明来源等级，见 8h），披露清单写进 `$RUN/01_brief/disclosure.json`。已有现成文件时才用 `--brief` / `--personas` 复制进来。
 
 > 后续命令沿用这里的 `$S` 与 `$RUN`；换终端时先重新赋值。
 
@@ -143,21 +145,56 @@ python $S/validate.py quota --personas "$RUN/02_personas/personas.csv" \
 
 `run_survey.py --questions` 接受 JSON 或每行一问的 txt，**完全替代**内置示例集。正式研究一律用 `questions.json`：`questions.json` 是归档必填、要过 `validate.py questions` 关卡、也是 `criterion` 挂判据的唯一载体；txt 只够临时试跑，不进档案。
 
+**写完先分诊，再开跑。** 每题必须标注这一题到底能不能交给 AI：
+
+```json
+{"qid": "q1", "text": "你的第一反应是什么？", "simulatability": "可模拟",
+ "evidence": "价格接受度在公开语料里有大量同义表达。"}
+```
+
+```bash
+python $S/validate.py triage --questions "$RUN/01_brief/questions.json" --strict
+```
+
+四态封闭：`可模拟 / 需校准 / 不可模拟 / 结构性禁区`。判禁区必须挂否决码（`V1_真实经历` 问当年为什么选那家、`V2_未来具体值` 问具体什么时候买、`V3_内部信息` 问竞品底价、`V4_敏感属性`、`V5_语料空白`、`V6_合规风险`）；**只要有一道题判禁区，关卡就阻断**——那题转真人，不许用合成答案填空。这份分诊表本身就是交付物：报告要逐题写清哪几道题没交给 AI。
+
+**价格题的另一条硬规则：一档一会话。** 一轮里把 10 个价位一起喂给模型，它会配合你演出一条完美的单调曲线，而且训练语料里的价格是历史价格，偏离常见价格带就越失真。做法是**一个价位一个 run**（study 里就是一个 stimulus），人设里写价格锚（"日常同类单价 3–4 元，超 6 元会犹豫"），题面用**相对指数**（"为你平时同类产品的 1.3 倍"）。代价是拿不到绝对价点——这个本来就不该由合成样本给。
+
 量表（`--scale`）：
 
 | `--scale` | 用于 | 1 分 | 5 分 |
 |---|---|---|---|
 | `purchase_intent` | 会不会买 | 肯定不会买 | 肯定会买 |
 | `appeal` | 有没有吸引力 | 完全没有吸引力 | 非常有吸引力 |
-| `pricing` | 价格是否划算 | 贵得无法接受 | 非常划算 |
+| `pricing` | 价格是否接受（**默认尺子已换成不含价格词的五组**） | 完全不能接受 | 完全能接受 |
 | `relevance` | 需求相关性 | 完全不相关 | 极其相关 |
 | `attitude` | 总体态度 | 完全负面/反对 | 完全正面/支持 |
 | `trust` | 信任度 | 完全不信 | 完全相信 |
 | `clarity` | 清楚程度 | 完全看不懂 | 一眼就懂 |
 | `agreement` | 同意程度 | 完全不同意 | 完全同意 |
+| `pricing-v1` | **已弃用**，只用于复现 2026-12 之前的老档案 | 贵得无法接受 | 非常划算 |
 | `custom` | 自定义 | 用户锚定 JSON | 用户锚定 JSON |
 
-至少 4 组锚定语句，每组 5 句，方向必须一致。格式见 `references/SSR_METHODOLOGY.md`。
+内置 `pricing` 的锚定句就是 `templates/anchors/pricing-v2.json` 那五组（`acceptance` / `fairness` / `willingness` / `choice_stance` / `recommendation`），id 为 `builtin-pricing-v2`：价格语义只出现在被测的方案文本里，不出现在尺子里。想要自己改措辞再用 `--scale custom --custom-anchors`，并且**改完必须过体检**：
+
+```bash
+python $S/validate.py anchors --file skills/ssr-market-research/templates/anchors/pricing-v2.json --strict
+```
+
+`pricing-v1`（四组「贵/价格/划算/预算」）留着只为复现旧档案的 `scores.json`；用新脚本重评旧文本时会得到 `builtin-pricing-v1` 这个 id，与 v2 不同 id、不同哈希，`study check` 因此不会把两把尺子混成一次研究。
+
+体检拦三类硬错：锚定句含被测物（18 个价格/品牌词 + `\d元`/`¥` 之类正则）、某组不是 5 档、中点带强度词（刻度不对称；`不一定` 这类被否定的强度词不算）。
+
+单调性也查，但只用两路**弱**信号，别把它当语义证明：
+
+| 判定 | 含义 | 怎么办 |
+|---|---|---|
+| `anchor_reversed`（**阻断**） | 程度词梯读出来是 5→1，尺子整体倒挂 | 把这一组五句倒过来写 |
+| `anchor_unordered`（**阻断**） | 词梯读得出，但不是单调序列，五句不在同一根轴上 | 一组只沿一根轴写：轻→重、否→肯 |
+| `anchor_direction_unreadable`（警告） | 五句里没有可识别程度词（例如「远低于/略低于/刚好…」这种底线写法，说不清底线是地板还是上限） | 换成明确程度词，或人工用镜像测试确认 |
+| `anchor_band_flat`（警告） | 相邻两档字面几乎不重合，可能不是一个构念 | 同一句式只改程度词 |
+
+词梯之外，每组还会报 `adjacent_similarity` / `distant_similarity`（相邻句 vs 远端句的字面重合度）。**刻度是否等距、五句是否真被读成 1–5，机械检查证明不了，要靠真人镜像测试。**
 
 ### 3. 研究简报
 
@@ -335,12 +372,29 @@ Key / 模型名由用户自己申请和填写，**不代填、不写死、不写
 
 ```bash
 # 8a 派生统计事实；--dims 指定分群维度（任意人设字段）
-#    需要置信区间时加 --bootstrap 2000：总体与各组均值的 95% 区间
+#    区间默认开启（按人设整簇重抽 2000 次）；只要点估计时加 --no-bootstrap
 #    多波次对比时加 --against T1/05_scores/summary.json：输出分数位移表（longitudinal）
 python $S/run_store.py analyze --run-dir "$RUN" --dims archetype,age,income,role,budget
 ```
 
-输出 `05_scores/summary.json`（`overall` / `distribution` / `stability` / `bootstrap` / `research` / `segments` / `joint_groups` / `longitudinal`（`--against` 时） / `warnings`）与 `06_analysis/segments.json`。置信区间来自**合成回答的重采样**，用来回答"两组均值差是不是真差异"——**看两组 `ci95` 是否重叠，不要直接比均值**；它仍不是真人抽样误差。联合组（`J*`）的分数在 `joint_groups` 单列，不并入人设分群。"差异明显"的措辞按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值执行；多波次（前后测）规范见同文件 5.2 节。
+输出 `05_scores/summary.json`（`overall` / `distribution` / `stability` / `uncertainty` / `contract` / `research` / `segments` / `joint_groups` / `longitudinal`（`--against` 时） / `warnings`）与 `06_analysis/segments.json`。
+
+**读区间先看四个数**（都在 `summary.uncertainty`）：`n_eff`（有效样本量，**这才是样本量**）、`deff`（设计效应）、`rho` + `rho_source`（同一人设多轮之间的相关；每人轮次 <3 时只能按 0.7 假设并标 `assumed`，需核实）、`mdd`（可检测差异）。**调用次数不是样本量**：1000 次调用、30 个人设、轮次间 ρ=0.7 时 `n_eff` 只有 137，"跑了一万次"在统计上没有意义。区间按**人设**整簇重抽，它覆盖人设间变异，**不含**真人抽样误差与锚定误差（`uncertainty.coverage` 里写明了哪几项没覆盖）。
+
+**区间还看第五个数**：`ci95` 的 `ci_method`。整簇重抽不是万能的——**少簇时它修不好区间**。`k` 个簇的重抽均值只落在有限个支撑点上（`k=1` 只有 1 个，`k=2` 只有 3 个），分位区间的真实覆盖率远低于名义 95%：
+
+| `ci_method` | 条件 | 含义与怎么写 |
+|---|---|---|
+| `no_ci` | `k = 1`（单个人设，或单个联合组） | **没有区间**（`ci95: null`）。不是"很准"，是"根本没估"——不能宣称任何差异 |
+| `no_ci` | 簇间方差为 0（`ci_reason=zero_variance`） | 所有人设得分完全一致：宽度 0 的区间会被读成"零误差"，`mdd` 也会变成 0 从而让任何极差都"可检出"。**两个都不给**，先查评分退化或人设同质化 |
+| `bootstrap_t_widened` | `2 ≤ k < 10` | 分位区间已按 `t(k-1)/z` 放大半宽（`ci_widen_factor`），原始值留在 `ci95_boot_only`；`mdd` 也改用 t 关键值。少簇的区间只能说明"不知道" |
+| `bootstrap_percentile` | `k ≥ 10` | 纯分位区间，`mdd_z = 1.96` |
+
+`2 ≤ k < 10` 的组**不要写"谁高谁低"**；`k = 1` 的组连区间都没有，只能写"这个人的一票"。`k=2` 时半宽要放大 6.5 倍，通常贴满整根 1–5 量表（`ci_clamped=true`）——这就是实话。
+
+**分群门槛按独立人设算，不按回答条数**：某组少于 30 个独立人设时 `small_sample=true`，只能作方向提示。别拿"这个组有 60 条回答"当够用——那 60 条可能只来自 30 个人重复两轮。
+
+联合组（`J*`）的分数在 `joint_groups` 单列，不并入人设分群。一个联合组就是一个构造、只贡献一个簇，所以它的 `ci95` 是 `null`（`ci_method=no_ci`）——**不是**退化成单点。给一个点等于说"没有误差"，那是假的。"差异明显"的措辞按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值执行；多波次（前后测）规范见同文件 5.2 节。
 
 **8b 质量抽检（归档必填，不能省）**：合流体检拦得住缺失/复制/占位，拦不住**又长又空**的回答。由我从 `responses.json` 抽样，**条数按"非空回答条数（人数 × 轮次）"的 10% 算，至少 3 条**——不是按人数算，一个人跑两轮就是两条可抽的样本。逐条按四个问题打 1–5 分，写成 `06_analysis/quality_review.md`（**抽检表必须是该文件第一张表**，`verify` 只数第一张表的行数，少于 `max(3, ceil(10%))` 直接拦；逐题问答表不要写进这个文件，会顶掉抽检表）：
 
@@ -357,19 +411,117 @@ python $S/run_store.py analyze --run-dir "$RUN" --dims archetype,age,income,role
 8c 我读 summary.json + responses.json，写 06_analysis/qualitative.md
 8d 我按 templates/report.md 写 07_report/report.md
    └ 含"人设库回流"一节：已回流 N 条 / 未回流（说清没通过标准还是本轮没跑）
+   └ 含"披露"一节：六要素 + 具名复核人，与 01_brief/disclosure.json 一致
+   └ 写明"人设来源等级：A/B/C"，并按等级限制可外推的范围
    └ 含"附录：问答对照"三张表：人设表 / 提问表 / 逐人问答表，逐题展开
    └ 三张表照 02_personas/personas.csv、01_brief/questions.json、
      04_interviews/qa_matrix.csv 抄，不手打；行数 >300 时每题留前 200 字并指到 CSV
    └ 总体档位抄 summary.json 的 overall.verdict，不按平均分重算
 ```
 
-**8d' 对抗性自检（交互/标准模式固定做，快速模式可跳）**：报告初稿完成后，起一个**反方子代理**攻击它——挑过强的结论、没有原文依据的表述、样本不足却下了判断的分组、把合成引语写得像真人证言的地方。攻击结果逐条核对：站得住的补进证据，站不住的降级措辞或删掉，剩下的写进报告"何时不要相信这些结果"章节。这也是 WorkBuddy 原生能力：一个子代理 + 报告初稿，不加脚本。
+**8d' 对抗性自检（交互/标准模式固定做，快速模式可跳过）**：报告初稿完成后，起一个**反方子代理**攻击它——挑过强的结论、没有原文依据的表述、样本不足却下了判断的分组、把合成引语写得像真人证言的地方。攻击结果逐条核对：站得住的补进证据，站不住的降级措辞或删掉，剩下的写进报告"何时不要相信这些结果"章节。这也是 WorkBuddy 原生能力：一个子代理 + 报告初稿，不加脚本。
+
+### 8e 多方案对比：study 层（对比模式必做）
+
+**两个以上方案要排名时，先建 study。** 它不是多一层包装，而是唯一能承载"这些方案属于同一次研究"的地方——没有它，10 个价位就是 10 个互不相识的 run，排名只能靠人脑拼。
+
+```bash
+python $S/run_store.py study init --study-dir output/studies/20261207-window-price
+```
+
+建完往 `study.json` 写方案清单（**一档一个 run，绝不把多档塞进一轮**）：
+
+```json
+{"study_id": "20261207-window-price",
+ "shared": {},
+ "stimuli": [
+   {"id": "p900",  "label": "900 元/㎡",  "brief": "01_brief/brief.md", "run_dir": "runs/p900"},
+   {"id": "p1200", "label": "1200 元/㎡", "brief": "01_brief/brief.md", "run_dir": "runs/p1200"}
+ ],
+ "baseline": {"design": "none", "ref": ""}}
+```
+
+每个 `run_dir` 就是一次完整的单方案调研（第 1–8 步照走，人设、问题、量表、嵌入模型完全相同）。然后：
+
+```bash
+python $S/run_store.py study check --study-dir output/studies/<id> --strict   # 前提一致吗
+python $S/compare_stimuli.py --study-dir output/studies/<id>                  # 跨方案统计
+```
+
+`study check` 比的是**人设库与问题清单的 sha256**，不是行数——改一个人的年龄，行数不变，但已经不是同一批人了，直接拦住。缺一个 run 目录、量表不同、嵌入模型不同、锚定集不同，全部阻断。
+
+锚定集靠 `init` 落的印：建 run 时写 `python $S/run_store.py init --run-dir runs/p900 --anchor-set-id pricing-v2 ...`，值会进 `00_meta/run.json`，`study check` 从那里读并回填到 `study.json` 的 `shared.anchor_set_id`。**空值不阻断**（旧档案没有这一项，照样能查），只有两个都写明了、但写的不一样才拦——那说明两档用的是两把尺子。
+
+id 是人写的，可能写错；`score_ssr.py` 还会把锚定内容的 **sha256** 写进 `scores.json` 的 `anchor_sha256`，`study check` 同时比这个。改了锚定句里的一个字，哈希就变，同一个 id 也拦得住——所以**不要手改锚定文件**，要改就新开一个 id。哈希算的是**内容**（解析后 `sort_keys` 序列化），不是文件字节：只调缩进不算换尺子。
+
+**一档有哈希、一档没有（旧版评分）也会阻断。** 缺哈希的那一档无法证明用的是同一把尺子，混进来就等于把两把尺子当成一把——重评那一档再合并，不要"先算出来再说"。
+
+`compare.json` 给出每个方案的 `mean / ci95 / n_eff / mdd / p_rank1`，以及一个三态 `gate`：
+
+| `gate.status` | 含义 | 报告怎么写 |
+|---|---|---|
+| `rankable` | `P(rank1) ≥ 0.90`，且第一名与第二名区间不重叠 | 可以排名 |
+| `head_only` | `0.70 ≤ P(rank1) < 0.90`，或前两名区间重叠 | 只报第一名与末位，其余"同档" |
+| `no_ranking` | `P(rank1) < 0.70`，或极差 ≤ `mdd` | **禁止排名**，只能写"同档 / 本次无法区分" |
+
+**极差小于 `mdd` 时不许排序**，这是 10 档定价事故的直接护栏：均分差 0.218 分、组内 SD 0.8、`n_eff` 约 30 时，`mdd` 约 0.6，10 档全落在同一置信带里，排名纯是噪声。`no_ranking` 不是失败，是正确结论；要排名就加人设或改相对价格指数，别改阈值。
+
+### 8f 真人校准（有真人数据时才做；没有就明写"未校准"）
+
+```bash
+python $S/calibrate.py --synthetic output/studies/<id>/08_compare/compare.json \
+  --real output/studies/<id>/00_baseline/real.json \
+  --out output/studies/<id>/09_calibration/calibration.json
+```
+
+`real.json` 的结构是 `{"concepts":[{"id":"p900","mean":3.9}],"provenance":{…}}`（有第二波重测再加 `"retest":[…]"`）。四指标并列，缺一不完整：**达成率**（ρ ÷ 天花板）、**Spearman ρ**、**KS**（概念级均分分布）、**MAPE + 偏差方向**。
+
+**`provenance` 不是可选项，是天花板能不能用的开关。** 五项齐全（`source` / `method` / `n_human` / `collected_at` / `reviewed_by`）且 `n_human ≥ 20`，`measured` 才算数；缺一项，天花板自动降回 `assumed_0.85` 并记进 `completeness.missing`。`templates/calibration_baseline.example.json` 带 `synthetic_example: true`，传进去会被直接拒绝——示例永远变不成天花板。
+
+- **天花板**只有两个合法来源：`measured`（真人两波数据做 2000 次对半拆分 + Spearman-Brown，需 ≥10 个概念）或 `assumed_0.85`（并标"需核实"）。**没有第三种，也不许把假设写成实测。**
+- 概念数 ≥ 20 自动做 70/30 留出；**有留出就用留出集判 `gate.basis = attainment_holdout`**，样本内 ρ 只是上界。不足就写"未做留出，样本内估计"。
+- 四态结论：`通过（≥0.70）/ 有条件通过（≥0.55）/ 降级（≥0.40）/ 不通过`；概念不足或 ρ 不可计算时是 `未校准`——**"没测出来"不等于"不通过"，但两者都不能出分值结论**。
+- **达成率 >1 判 `降级`，不判通过。** 分子高过分母，说明天花板估低了或过拟合了，这不是好消息。
+- 校准结果写回锚定集版本（`anchors/*.json` 的 `calibrated_at` + 折减系数）与人设库的 `calibration_history`，下一轮起点才不同。**回流是这一层的终点，不是附录。**
+
+### 8g 价格题的读法
+
+只给**档位排序**，不给点估计、不给弹性、不把 PSM 的 OPP 写成建议零售价。绝对价点由真人给，合成样本给的是"哪一档开始整群劝退"。
 
 **分工**：脚本产出统计事实，我写定性分析与报告。`qualitative.md` 必须引用人设编号、区分多数/少数/个例、写出反例与不敢下的结论。报告章节按决策裁剪，不套固定模板：
 
 - 概念筛选：各方案吸引点/劝退点、谁买账谁抗拒、原话、真人验证。
 - 定价：整群劝退的档位、价格以外的反对意见、增项争议、真人价格阶梯。
 - 政策/内部方案：各方分歧、误读点、可接受的配套、使用边界。
+
+### 8h 披露与人设来源（新建档案必做，`verify` 会拦）
+
+`run_store.py init` 会给新档案写 `disclosure_required: true`。这意味着 `verify --strict` 会查两件事，缺了就不给归档：
+
+**① `01_brief/disclosure.json` 六要素 + 具名复核人**（模板 `templates/disclosure.json`）：
+
+| 项 | 写什么 | 和谁对账 |
+|---|---|---|
+| `synthetic` | 必须是 `true` | 本流水线只产合成回答，写 false 即造假 |
+| `model` | 驱动访谈的模型名 + 版本 / 日期 | 无 |
+| `persona_source` | `grade` + `n_personas` + `basis` | `n_personas` 与 `personas.csv` 行数一致；`grade` 与 `personas_meta.json` 一致 |
+| `questions_ref` | 问题清单路径 | — |
+| `scale` | `name` + `anchor_set_id` | `scores.json` 的 `scale`、锚定集 id（`run.json` 没写就比 `scores.json` 的实跑值） |
+| `calibration` | `measured` / `assumed` / `none` | 写 `measured` 就必须有 `09_calibration/calibration.json` 且天花板是实测 |
+| `reviewer` | **真实姓名** + 角色 + 日期 | 空、`待定`、`TBD`、`无` 全部阻断 |
+
+**② `02_personas/personas_meta.json` 人设来源等级**（模板 `templates/personas_meta.json`）：
+
+| 等级 | 含义 | 报告能写多远 |
+|---|---|---|
+| `A` | 真实个体记录（客户/会员真实名单、公开数据集真实记录） | 「这 N 人怎么看」+ 可追溯来源 |
+| `B` | 分布对齐真实统计，个体是合成的 | 「按 XX 分布构造的人设样本」 |
+| `C` | 纯合成，无外部分布依据 | **只能写「这 N 个人设怎么看」** |
+| 未声明 / 非法值 | 一律按 C 对待 | 同上 + `verify` 阻断（新档案） |
+
+C 级或未声明时，报告里出现「具有代表性」「代表整体」「普遍如此」「典型样本」这类主张，`verify` 直接判不完整——「不具有代表性」因为带否定词不会命中。**等级不是质量分，是这句话能推多远。**
+
+旧档案（`run.json` 没有 `disclosure_required`）不会被追溯性判死；想按新标准补，就在 `run.json` 里加上这个键再跑 `verify`。
 
 ### 9. 存档：把整次调研交给用户
 
@@ -400,9 +552,11 @@ output/runs/<run_id>/
   01_brief/plan.json               研究计划契约（我写，归档必填）
   01_brief/plan_check.json         计划自检报告（validate plan --report，归档必填）
   01_brief/questions.json          本次问题清单（我写，归档必填）
+  01_brief/disclosure.json         披露清单：六要素 + 具名复核人（新档案必填）
   01_brief/quota.json              设计配额（我写，可选）
   01_brief/joint_groups.json       联合访谈分组（可选，需要组内协商时我写）
   02_personas/personas.csv         人设库（字段可扩展，复用即复现）
+  02_personas/personas_meta.json   人设来源等级 A/B/C（新档案必填，缺省按 C）
   03_research/research_pack.json   逐人 brief + 片段（可选，我检索并写）
   04_interviews/tasks/*.md         一人一份子代理任务（J* 为联合访谈任务）
   04_interviews/results/*.json     子代理原始输出
@@ -421,6 +575,19 @@ output/runs/<run_id>/
 ```
 
 `run_store.py` 的 `REQUIRED` / `OPTIONAL` 是这套目录的唯一事实源；改目录先改脚本，再同步这份树。
+
+**多方案 study 是 run 的外层，run 结构一个字节不改**（旧档案照样能 `verify`）：
+
+```text
+output/studies/<study_id>/
+  study.json                    共享前提 + 方案清单（我写 stimuli，study check 回填 sha256）
+  00_baseline/real.json         真人基准（可选，没有就写 assumed）
+  runs/<stimulus_id>/           同上面的 run 结构，一个方案一个
+  08_compare/study_check.json   前提一致性校验（study check 生成）
+  08_compare/compare.json       跨方案统计 + 排名三态判定（compare_stimuli 生成）
+  09_calibration/calibration.json  四指标 + 天花板来源 + 留出（calibrate 生成）
+  09_calibration/cases/         校准与失败案例登记（我写）
+```
 
 持久人设库（跨次调研复用，**不进档案**，路径由用户指定或默认放工作区根）：`personas_lib.jsonl`——写人设前先查，调研后把验证过的人设回流进去（见第 4 步）。
 
@@ -446,9 +613,15 @@ output/runs/<run_id>/
 | `templates/research_pack.example.json` | 研究资料包示例（**占位数据**） |
 | `templates/report.md` | 报告骨架 + 填写示例 |
 | `templates/personas.csv` | 8 人示例人设 |
-| `scripts/validate.py` | `plan` / `questions` / `quota` / `compare` 四个机械关卡 |
+| `templates/personas_meta.json` | 人设来源等级 A/B/C 的声明模板 |
+| `templates/disclosure.json` | 披露六要素 + 具名复核人模板 |
+| `templates/calibration_baseline.example.json` | 真人基准格式示例（带 `synthetic_example`，**不能当基准用**） |
+| `templates/anchors/pricing-v2.json` | 价格量表锚定：刻意不含价格/品牌词、五组同向单调，定价题一律用它 |
+| `scripts/validate.py` | 机械关卡：`plan` / `questions` / `quota` / `compare` / `triage` / `anchors` |
 | `scripts/run_survey.py` | 一人一份任务文件 + manifest + token 估算 |
 | `scripts/collect_interviews.py` | 汇总问答、回填 responses 与逐题 qa、生成 qa_matrix.csv、体检缺失/复制/多轮雷同 |
-| `scripts/score_ssr.py` | 真正的 SSR 评分（8 个内置量表 + 自定义） |
-| `scripts/run_store.py` | 档案：`init` 建目录、`analyze` 统计事实（`--bootstrap` 区间 / `--against` 波次位移）、`verify` 体检+索引+打包 |
+| `scripts/score_ssr.py` | 真正的 SSR 评分（8 个内置量表 + 自定义锚定） |
+| `scripts/run_store.py` | 档案：`init` 建目录、`analyze` 统计事实（默认整簇自举 / `--against` 波次位移）、`verify` 体检+索引+打包、`study init/check` 管多方案前提 |
+| `scripts/compare_stimuli.py` | 跨方案配对重抽、`P(rank1)`、`mdd`、排名三态闸门 |
+| `scripts/calibrate.py` | 合成 vs 真人的四指标校准与四态结论 |
 | `examples/` | 概念测试与定价研究案例（示例，不是唯一用法） |

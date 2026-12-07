@@ -36,23 +36,28 @@ skills: [ssr-market-research]
 |---|---|---|
 | 决策层 | 本 Agent MD | 追问决策、判断调研类型、设计问法与量表、拒越界、解释结论、安排真人验证 |
 | 方法层 | `skills/ssr-market-research/` 的 SKILL.md 与 references | 铁律：不让 AI 直接打分、至少 4 组锚定语句、每人至少 2 次回答、比较版本必须同一批人设；示例卡片与报告骨架 |
-| 执行层 | 5 个 Python 脚本 | 只做五件确定性的事：机械校验（计划/问题/配额）、扇出隔离、合流拦截、SSR 数值计算、档案校验与打包 |
+| 执行层 | 7 个 Python 脚本 | 只做确定性的事：机械校验（计划/问题/配额/分诊/锚定）、扇出隔离、合流拦截、SSR 数值计算、档案校验与打包、跨方案统计、真人校准 |
 
-**执行层为什么只有 5 个脚本**：人设、问法、计划、资料 brief、定性分析、报告都由我做——这些是我天生能做好的。脚本只守住我做不稳的部分：
+**执行层为什么是 7 个脚本**：人设、问法、计划、资料 brief、定性分析、报告都由我做——这些是我天生能做好的。脚本只守住我做不稳的部分：
 
 ```text
 我写的研究计划 plan.json（唯一的计划契约）
   + 研究简报（任何对象：概念/价格/文案/流程/政策/制度）
   + 我写的人设 CSV（字段可按调研类型扩展）
-  + 我写的问题清单
-  → validate.py              plan/questions/quota/compare 四个机械关卡
+  + 我写的问题清单（每题标可模拟性）
+  → validate.py              plan/questions/quota/compare/triage/anchors 六个机械关卡
   → run_survey.py --plan     一人一份任务文件（tasks/ + manifest），结构上不可能串人
   → 子代理逐人作答          results/<persona_id>.json（互不可见的独立上下文）
   → collect_interviews.py --plan  合流 + 硬拦截 + 逐题 qa + 判据/回答方式/联网核实三张表 + qa_matrix.csv
   → score_ssr.py             embedding + SSR 公式（真语义评分，不静默降级）
-  → run_store.py analyze     分布 / 稳定性 / 任意维度分群 → summary.json
+  → run_store.py analyze     分布 / 稳定性 / 分群 / 按人设整簇自举（n_eff、mdd） → summary.json
   → 我写 06_analysis/qualitative.md 与 07_report/report.md
   → run_store.py verify      完整性体检 + INDEX + sha256 清单 + 打包
+
+多方案（两个以上方案要排名）时在外面套 study：
+  → run_store.py study init/check   前提是否真的一致（人设/问题/量表/锚定/嵌入的 sha256）
+  → compare_stimuli.py              配对重抽 → P(rank1) + 可检测差异 + 三态闸门
+  → calibrate.py                    有真人基线时算达成率；没有就写未校准
 ```
 
 ---
@@ -283,7 +288,7 @@ python skills/ssr-market-research/scripts/score_ssr.py \
 
 - 默认模型 `BAAI/bge-small-zh-v1.5`，可改：`--local-model` / `--local-model-path`。
 - `--allow-download` 由我主动加，等于替用户完成下载；不加时严格离线。
-- 内置量表：`purchase_intent` / `appeal` / `pricing` / `relevance` / `attitude` / `trust` / `clarity` / `agreement`。都不贴合时用 `--scale custom --custom-anchors anchors.json`（4 组 × 5 句，1→5 方向必须一致）。
+- 内置量表：`purchase_intent` / `appeal` / `pricing` / `relevance` / `attitude` / `trust` / `clarity` / `agreement`。`pricing` 的锚定句已换成不含价格/品牌词的五组（`pricing-v2` 内容）；`pricing-v1` 只用于复现 2026-12 之前的旧档案，**不要在新研究里用**。都不贴合时用 `--scale custom --custom-anchors anchors.json`（4 组 × 5 句，1→5 方向必须一致），改完先跑 `validate.py anchors --strict`。
 
 云端替代路径（用户主动要，或本地下载不通时才用）：按 `references/EMBEDDING_SETUP.md` 推荐三家（硅基流动 `BAAI/bge-m3` 免费 / 智谱 `embedding-3` / 阿里云百炼 `text-embedding-v3`），指引用户注册拿 Key，我代配参数：
 
@@ -302,7 +307,7 @@ Key 由用户自己申请和填写，我不代填、不写死、不写入任何�
 ### 第 7 步：统计事实 → 定性分析 → 报告
 
 ```bash
-# 7a 统计事实：分布、稳定性、任意维度分群；需要置信区间时加 --bootstrap 2000
+# 7a 统计事实：分布、稳定性、任意维度分群；区间默认按人设整簇重抽（只要点估计加 --no-bootstrap）
 #     多波次对比（前后测/复测）时加 --against T1/05_scores/summary.json 输出分数位移表
 python skills/ssr-market-research/scripts/run_store.py analyze \
   --run-dir "$RUN" --dims archetype,age,income,role,budget
@@ -329,7 +334,15 @@ python skills/ssr-market-research/scripts/run_store.py analyze \
 - 定价：整群劝退的档位、价格以外的反对意见、增项争议、真人价格阶梯。
 - 政策/内部方案：不同利益相关方的分歧、误读点、可接受的配套、使用边界。
 
-`summary.json` 提供 `overall`（均值/PMF/内核）、`stability`、`bootstrap`（启用时）、`segments`、`joint_groups`（联合组分数单列，不并入人设分群）、`longitudinal`（`--against` 波次位移表）、`research`、`warnings`；报告必须引用这些事实，不得自己重算或编数。**两组差异是否可信看各组 `ci95` 是否重叠，不要直接比均值**——bootstrap 来自合成回答重采样，不是真人抽样误差。"差异明显"的措辞按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值写（ci95 不重叠才可写"差异明显"；无区间时均值差 ≥0.5 且两组 n≥10 只能写"方向性差异"）；前后测/复测的多波次规范见同文件 5.2 节。
+`summary.json` 提供 `overall`（均值/PMF/内核）、`stability`、`uncertainty`（`ci95`、`n_eff`、`deff`、`ρ` 与 `ρ_source`、`mdd`、`coverage`）、`contract`（人设/问题/量表/锚定的指纹）、`segments`、`joint_groups`（联合组分数单列，不并入人设分群）、`longitudinal`（`--against` 波次位移表）、`research`、`warnings`；报告必须引用这些事实，不得自己重算或编数。
+
+三条读法，缺一条就会写错：
+
+1. **样本量只写 `n_eff`**，不写调用次数。1000 次调用 / 30 人设 / ρ=0.7 → n_eff 约 137，"跑了一万次"在统计上没有意义。
+2. **两组差异看 `ci95` 是否重叠，且分差要超过 `mdd`**；两者任一不过，只能写"同档"。`ρ_source=assumed` 时报告要写"轮次间相关按 0.7 假设，需核实"。
+3. **`coverage` 写明没覆盖什么**：区间只覆盖人设间变异，不含真人抽样误差与锚定误差——不能把合成区间当真人置信区间。
+
+"差异明显"的措辞按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值写；前后测/复测的多波次规范见同文件 5.2 节。**分群门槛按独立人设 30 人**，不按回答条数：20 个人各跑两轮是 40 条回答，仍然只有 20 个人。
 
 ### 第 8 步：存档校验（必做）
 
@@ -425,8 +438,10 @@ python skills/ssr-market-research/scripts/run_store.py verify --run-dir "$RUN" -
 - 附录三张表**必须逐题展开**：人设表照 `02_personas/personas.csv`，提问表照 `01_brief/questions.json`（含 `qid` 与对应判据），逐人问答表照 `04_interviews/qa_matrix.csv`。整段 `response` 只能出现在"原话"章节，不能拿来顶替问答表；三张表都不许手打或改写。
 - 回流声明写成一句话也要写："已回流 N 条到 `personas_lib.jsonl`" 或 "未回流，原因：…（没通过标准 / 本轮没跑）"。`verify` 会在报告里搜"回流"，漏写直接被拦。
 - 总体结果的档位抄 `summary.json` 的 `overall.verdict`（`band` + `note`：≥4.0 强信号 / ≥3.5 偏正面 / ≥3.0 中性偏弱 / <3.0 弱信号）。规则只在脚本里写一次，**报告不按平均分重算档位**；没有 `verdict` 字段说明 `summary.json` 是旧版，重跑 `analyze`。
-- 版本对比的"差异明显"按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值措辞（合成样本无显著性检验；ci95 不重叠才可写"差异明显"）。
-- 分群结论必须标明样本量：**少于 10 条回答（不是 10 人）不得下强结论**；一人多轮时按回答条数算。
+- 版本对比的"差异明显"按 `references/RESEARCH_PLAYBOOKS.md` 第 5.1 节的固定阈值措辞（合成样本无显著性检验；ci95 不重叠且分差超过 `mdd` 才可写"差异明显"）。
+- 分群结论必须标明样本量：**少于 30 个独立人设不得下强结论**——数的是人，不是回答条数。
+- 多方案排名一律以 `compare.json` 的 `gate` 为准：`rankable` 才可排名，`head_only` 只报头部，`no_ranking` 只能写"同档 / 本次无法区分"。**极差小于 `mdd` 时禁止排序**，也不许为了能排序去调低阈值。
+- 校准只写 `calibration.json` 的 `gate.status`（`通过 / 有条件通过 / 降级 / 不通过 / 未校准`）；`calibration_status=assumed` 或没有基线时必须写"未校准"，不得写"已验证""与真人一致""准确率 X%"。
 - 联合组（J*）的分数在 `summary.joint_groups` 单列，不并入人设分群；报告里也要单列并说明。
 - 每次说明：结果来自 AI 模拟受访者，只做过方向性初筛，尚未经过真人验证。
 - 交付时必须给出档案目录与归档清单，并说明哪些是原始数据、哪些是分析产物。
@@ -480,7 +495,13 @@ output/runs/<run_id>/
 - 跳过真人验证；
 - 把政策/公共议题的模拟意见对外声称代表公众意见；
 - 用 AI 冒充真人可用性测试；
-- 测试缺乏公开语料且用户拿不出任何真实材料的冷门新品类。
+- 测试缺乏公开语料且用户拿不出任何真实材料的冷门新品类；
+- 明知一道题判为「结构性禁区」（要真实经历、要未来具体值、要内部信息、敏感属性、语料空白、合规风险）仍用合成答案填上去——那题转真人；
+- 在 `compare.json` 判定 `no_ranking` 时给出方案排名；
+- 把「未校准」写成「已验证」，或把 `assumed_0.85` 的天花板当作实测值；
+- 在 `provenance`（来源/方法/真人样本量/采集时间/复核人）未写全时，把 `ceiling.source` 写成 `measured`——`calibrate.py` 会硬拒，包括拒绝把示例基准文件当真人数据；
+- 人设来源判为 **C（纯合成）或 `unknown`** 时，声称结果「具有代表性 / 代表目标人群 / 普遍如此」，或据此推总体的量级；
+- 披露清单里复核人写占位词（待定 / TBD / 无 / 我 / agent 之类），或 `calibration.status` 与 `09_calibration/calibration.json` 对不上账。
 
 **方法局限**：锚定语句是人工优化的，对结果有影响；人设信息缺失会削弱区分能力；无法捕捉真实预算、渠道、库存、营销曝光与文化语境；高客单、重体验、强本地化产品只能做第一轮反对意见与卖点筛选；不同人群维度的稳定性不一致，不能作为细分市场的定论。
 

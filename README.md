@@ -8,7 +8,7 @@
 real web research per respondent, and Semantic Similarity Rating instead of asking the model for a number.
 
 [![CI](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml/badge.svg)](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)](#tests)
+[![tests](https://img.shields.io/badge/tests-74%20passing-brightgreen)](#tests)
 [![python](https://img.shields.io/badge/python-3.10%2B-blue)](#run-the-scripts-directly-cli)
 [![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 
@@ -55,11 +55,12 @@ flowchart LR
     D --> E[isolated subagents<br/>long-form answers]
     E --> F[collect_interviews.py<br/>merge + audit + qa matrix]
     F --> G[score_ssr.py<br/>embedding → PMF]
-    G --> H[run_store.py analyze<br/>distribution, segments, CIs]
+    G --> H[run_store.py analyze<br/>distribution, segments,<br/>persona-cluster CIs + n_eff]
     H --> I[report.md + verified archive]
 ```
 
-Only **five scripts**, and each one does only what must be deterministic:
+Only **seven scripts**: five for one run, two for a multi-stimulus study. Each one does only what must be
+deterministic:
 
 | Script | Responsibility |
 |---|---|
@@ -67,7 +68,9 @@ Only **five scripts**, and each one does only what must be deterministic:
 | `run_survey.py` | Fan-out and isolation: one task file per persona; joint-group interviews; resume |
 | `collect_interviews.py` | The single merge point: per-question `qa`, whole-answer `response`, QA matrix CSV, audit |
 | `score_ssr.py` | Real SSR: embeddings → similarity → PMF, 8 built-in scales + custom anchors |
-| `run_store.py` | `init` / `analyze` (bootstrap CIs, wave shift, joint groups) / `verify` (archive integrity) |
+| `run_store.py` | `init` / `analyze` (persona-cluster bootstrap, n_eff, wave shift, joint groups) / `verify` (archive integrity) / `study init|check` (one premise set across stimuli) |
+| `compare_stimuli.py` | Paired cluster bootstrap across stimuli: `P(rank1)`, `mdd`, three-state ranking gate |
+| `calibrate.py` | Synthetic vs human: attainment / Spearman / KS / MAPE + bias, ceiling source, holdout |
 
 Everything that needs judgment — the plan, the personas, the questions, the qualitative read, the report — is
 written by the agent, not by a template engine. That is deliberate: WorkBuddy already knows how to reason; the
@@ -127,7 +130,7 @@ python tests/validate_local.py                            # package structure, l
 ```
 
 The suite covers the full pipeline end to end — plan gating, fan-out isolation, merge/audit, SSR scoring,
-bootstrap CIs, archive verification, and the failure modes that used to be silent (mismatched question ids,
+bootstrap CIs over personas, archive verification, cross-stimulus ranking gates, calibration states, and the failure modes that used to be silent (mismatched question ids,
 legacy answers mixed into a per-question archive, mis-parsed income buckets).
 
 One test skips when no local embedding model is installed; everything else runs with **no third-party packages**.
@@ -204,7 +207,7 @@ If this saved you a week of guessing, a ⭐ helps other people find it.
 
 访谈成本随人数线性增长：首次建议 10–15 人 + 单轮，再放大到 50–100 人 × 2 轮。
 
-## 管线（只有 5 个脚本）
+## 管线（7 个脚本：5 个执行层 + 2 个 study 层）
 
 ```text
 plan.json（Agent 写 + validate 自检）
@@ -216,18 +219,28 @@ plan.json（Agent 写 + validate 自检）
   → 子代理逐人作答           results/<id>.json（单人一人一个；联合组一个子代理扮全组）
   → collect_interviews.py --plan  合流 + 硬拦截 + 逐题 qa + 判据/方式/核实三张表 + qa_matrix.csv
   → score_ssr.py             embedding + SSR 公式 → scores.json
-  → run_store.py analyze     分布 / 稳定性 / 分群 / --bootstrap 置信区间 / --against 波次位移 → summary.json
+  → run_store.py analyze     分布 / 稳定性 / 分群 / 按人设整簇自举（n_eff、deff、ρ、mdd）/ --against 波次位移 → summary.json
   → Agent 写                 quality_review.md 抽检表 + qualitative.md + report.md
   → run_store.py verify      必填检查 + 抽检条数 + 回流声明 + 问答对照 + INDEX.md + sha256 manifest + zip
 ```
 
+多方案（对比/价格阶梯）在这一层外面再套一个 study，**run 结构不变**：
+
+```text
+  → run_store.py study init/check   建 study.json、校验所有人设/问题/量表/锚定/嵌入真的一致（sha256）
+  → compare_stimuli.py              配对整簇重抽 → 每方案 mean/ci95/n_eff/mdd/P(rank1) + 排名三态闸门
+  → calibrate.py                    合成 vs 真人：达成率/ρ/KS/MAPE+偏差方向/留出 → 四态结论（缺基线写未校准）
+```
+
 | 脚本 | 职责 |
 |---|---|
-| `skills/ssr-market-research/scripts/validate.py` | 唯一的机械关卡：计划四问自检、判据覆盖、配额偏差与来源、分数可比性 |
+| `skills/ssr-market-research/scripts/validate.py` | 唯一的机械关卡：计划四问自检、判据覆盖、配额偏差与来源、分数可比性、题级分诊、锚定体检 |
 | `skills/ssr-market-research/scripts/run_survey.py` | 扇出与隔离：一人一份任务文件，禁止跨人泄漏；联合访谈分组；断点续跑 |
 | `skills/ssr-market-research/scripts/collect_interviews.py` | 唯一合流点：回填整段 `response` 与逐题 `qa`、生成 `qa_matrix.csv`、体检 |
 | `skills/ssr-market-research/scripts/score_ssr.py` | 真正的 SSR 评分：8 个内置量表 + 自定义锚定 |
-| `skills/ssr-market-research/scripts/run_store.py` | `init` 建档案、`analyze` 统计事实、`verify` 校验（含抽检条数与回流声明）/索引/打包 |
+| `skills/ssr-market-research/scripts/run_store.py` | `init` 建档案、`analyze` 统计事实（整簇自举 / 波次位移）、`verify` 校验/索引/打包、`study init/check` 管多方案前提 |
+| `skills/ssr-market-research/scripts/compare_stimuli.py` | 跨方案配对重抽、`P(rank1)`、`mdd`、排名三态闸门 |
+| `skills/ssr-market-research/scripts/calibrate.py` | 合成 vs 真人四指标校准与四态结论 |
 
 计划、人设、问法、研究 brief、抽检表、定性分析、报告、人设库回流由 Agent 完成，脚本不做这些。**计划不是可跳过的文档**：`plan.json`、`plan_check.json`、`questions.json`、`quality_review.md` 都是归档必填，`verify --strict` 还会检查自检没有被拦、抽检表不少于 `max(3, 10%)` 条（**分母 = 非空回答条数 = 人数 × 轮次**，不是人数）、报告写明了人设库回流结论；逐题档案另查 `qa_matrix.csv` 行数是否等于题数总和（少了/多了/混进 legacy 整段行都拦）与报告"问答对照"附录（旧档案自动跳过）。计划规范与完整示例见 [STUDY_PLAN.md](skills/ssr-market-research/references/STUDY_PLAN.md)。
 
