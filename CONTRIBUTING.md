@@ -7,6 +7,7 @@ license** and is also offered commercially — so contribution licensing matters
 - 提交前请先开 Issue 说明动机（小改动可以直接 PR）。
 - `main` 分支受保护：不能直接 push，必须通过 PR，CI 全绿 + 1 次 review 才能合并。
 - 讨论请用中文或英文，代码注释与文档用中文（对外 README 保持中英双语同步）。
+- **动手前先读 [`AGENTS.md`](AGENTS.md)**：它定了「什么交给 Agent、什么写成脚本」的判断标准，以及四条不可削减项。违反它的 PR 会被要求重做。
 
 ---
 
