@@ -1,6 +1,6 @@
 {
   "name": "ai-consumer-sim-researcher",
-  "version": "1.2.6",
+  "version": "1.3.0",
   "description": "WorkBuddy expert that runs any research question by simulating diverse respondents: a machine-checked study plan (decision, criteria, segments, place, answer-style mix) written and self-attacked before generation, one isolated stateless subagent per persona with criteria and web-verification injected into every task, per-question answers with a QA matrix appendix, controlled joint interviews for group decisions, resumable fan-out, bootstrap confidence intervals, a mandatory quality-review gate, a persistent persona library with verified-reflux, configurable questions and scales, true Semantic Similarity Rating scoring, and a fully archived research record.",
   "author": {
     "name": "Renderong",
