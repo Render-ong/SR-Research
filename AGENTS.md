@@ -59,6 +59,8 @@ WorkBuddy 的 agent 天生就会读文件、联网检索、写长文本、起独
 | **档案完整性** | 结论追不到「谁说的、看到什么、第几轮、多少分」 | `run_store.py` 的 `REQUIRED` / `verify --strict` |
 | **披露** | 合成被当成真人，就是误导 | `01_brief/disclosure.json` 六要素 + 具名复核人，`verify` 与档案交叉核对；报告须有「披露」一节 |
 
+**「第几轮」这一格现在是空的。** 档案里还没有 turn 概念，`verify` 查不出"第几次被追问才说出这句话"——读者只能看到一个摊平的总回答。这是真实偏差，不是措辞问题：登记在偏差表最后一行，随对话层落地才兑现。
+
 刻意走捷径时留一行注释，半年后靠它找回来：
 
 ```python
@@ -99,6 +101,7 @@ WorkBuddy 的 agent 天生就会读文件、联网检索、写长文本、起独
 | 真人校准达成率 / 天花板 | 已做且**不可伪造**：`calibrate.py` 的 `measured` 需 `real.json` 带 provenance（source / method / n_human≥20 / collected_at / reviewed_by）且 ≥10 个概念的重测两波；缺 provenance 一律降回 `assumed`；示例模板带 `synthetic_example`，传进去直接拒绝；达成率 >1 判 `降级` 不判 `通过`；≥20 概念时用留出集判 | 仍无真实基准数据（有机制、无数据），报告必须写「未校准」 | — |
 | 披露六要素 + 具名复核人 | 已做：`run_store.py init` 给新档案盖 `disclosure_required`，`verify` 查 `01_brief/disclosure.json` 六要素 + `reviewer.name`（占位名如「待定」直接阻断），并与 `scores.json` / `run.json` / `personas_meta.json` 交叉核对；旧档案没有该键，不追溯性判死 | — | — |
 | 人设来源 A/B/C 分级 | 已做：`02_personas/personas_meta.json` 声明 grade，`analyze` 写入 `summary.personas_source` 并按等级发警告，`verify` 要求报告写「人设来源等级」；C/未声明时报告出现「具有代表性」等主张即阻断 | 分级依据本身仍需人判断 | — |
+| 访谈是**对话**，不是问卷 | **未做**：一人一份任务文件、全部问题一次答完；`--replicates` 是独立重答；追问写在附录且不进评分。**这也正是上表「第几轮」那一格为空的原因** | 缺三样：turn（`transcripts/<pid>__w{n}.jsonl`）、主持人行为账（`validate.py interview` 的机械 lint）、可回溯引语；另缺拒答（现有 `ANSWER_MODES` 六态无 `refusing`）。**已有因而不必新建**：行为配额与长度预算（`ANSWER_MODES` + `min_answer_chars`）、人设构成配额（`01_brief/quota.json`）。方案见 [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md) 第十二节 v2（含 12 处审计修订） | P0 |
 
 缺口（G-1 study 层 / G-2 不确定性层 / G-3 校准层 / G-4 规矩层）的定义与改造路径见
 [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)。**按缺口改，八条一起消失；按条改，就是八个补丁。**
@@ -139,7 +142,7 @@ python -m unittest discover -s tests -p "test_*.py"   # 全绿
 python tests/validate_local.py                       # frontmatter / 头像 / 断链 / 机器路径
 ```
 
-再加**一次真实小样本**（10–15 人、单轮）。脚本绿不等于管线通。
+再加**一次真实小样本**：**单轮模式 10–15 人**；**对话模式按第十二节的验收口径**——12 人，每场覆盖全部 topic 且每个 topic 至少一层追问（只跑通 8 turn 不算，覆盖率会明显不足）。脚本绿不等于管线通。
 **没跑过一次端到端，不算改完。**
 
 > 历史教训：`SKILL.md` 的 frontmatter 里一个未加引号的 `": "` 让整个专家包被判资产无效。校验器拦得住，别去试探它。

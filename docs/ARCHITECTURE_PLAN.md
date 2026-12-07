@@ -286,3 +286,205 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 - **真人基准**：本机没有任何真人数据，`calibrate.py` 只能跑 `assumed_0.85`，报告只能写「未校准」。
   机制已备好（见第十节与 `references/HUMAN_VALIDATION.md` 的采集顺序），缺的是 30–50 份真人排序。
+
+---
+
+## 十二、对话式访谈层（v2）· 改造方案
+
+> 状态：**方案，未实施**（2026-12-07 第二次修订）。前三节把"数"做对了（区间、校准、披露）；
+> 本节要让"话"变真。v1 写在同一天早些时候，被 `AGENTS.md` 逐条审计后改掉了 12 处——
+> 审计记录见 §12.0，读方案的人先看这张表，就知道哪些坑已经踩过。
+
+### 12.0 v1 → v2：改了什么，为什么
+
+| # | v1 的写法 | 问题 | v2 的处理 |
+|---|---|---|---|
+| 1 | `double_barreled`：≥2 疑问标记**且指向不同 topic** | "指向哪个 topic"是语义判断，违反硬线 2 | 只数疑问标记，不判指向（规则降级为事实计数） |
+| 2 | `leading_question`：或**在问题里先给出选项** | 同上，识别"给了选项"必须读懂句子 | 删掉这半句，只留正则；归 Agent 抽检 |
+| 3 | `guide_drift` 用 Agent 自填的 `topic_id` 判断跑题 | 生成方自证，与"coverage 不许 Agent 手写"自相矛盾 | `topic_id` 由 `qid` 反查 guide 得到，Agent 只许写 `qid` |
+| 4 | 对象表只写"谁写/谁校验" | 没写"**谁能看见谁**"，一个主持人跨受访者复用就等于破隔离 | 契约加一列，主持人一人一场 |
+| 5 | 不理会 `verify` 的一题一行 | `qa_matrix.csv` 双向严格等号，按 ask 归并后必红 | 行数与外键口径一并改（§12.6） |
+| 6 | `transcripts/<pid>.jsonl` | 无波次维度，前后测与 `--replicates` 互相覆盖 | `<pid>__w{n}.jsonl` + 每行 `wave` |
+| 7 | `--max-turns 12` / `--max-probes 10` | 6 个 topic 至少 6 个主问 turn，算不出 10 层探测 | 改成预算公式（§12.7） |
+| 8 | 配额 60/20/12/8，验收 6 人 | 6 人取整后 `refusing = 0`，P0 恰好测不到负面能力 | `n≥7` 每种保底 1，`4–6` 人至少保 `refusing`/`perfunctory`（§12.4） |
+| 9 | 引语 ≥20 字连续子串 | `perfunctory` 单 turn 常不足 20 字，只有长篇能被引用 | 门槛按比例（§12.5） |
+| 10 | 配额按 `pid` 排序分配 | 现有实现已按 `sha256(pid)` 排，注释却写"stable by id" | 保留实现，补一条"跨 study 稳定"的断言 |
+| 11 | `guide.json` 的 sha256 只写在风险里 | 与 `anchor_sha256` 是同一类毛病，当时判为必做 | 升进 P0 契约 |
+| 12 | 验收"6 人 × 8 turn" | 与 `AGENTS.md` 第六节"10–15 人、单轮"打架 | 提出修订第六节（§12.9 末尾，待确认） |
+
+**另外两处是方案自身的事实错误，必须一起改：**
+
+- **v1 说"D-3 没有负面能力"，不准确。** `run_survey.py` 早已有 `ANSWER_MODES` 六态
+  （`deliberate/affective/herd/habit/constrained/perfunctory`）、默认份额 0.60/0.12/0.10/0.08/0.05/0.05、
+  逐人 `min_answer_chars`，并已落进 `responses.json` 的 `answer_mode`。所以 **v1 要新建的 `cooperation.json` 是重复造轮子**，
+  v2 删掉它，只在现有六态上加第七态 `refusing`。
+- **v1 说"没有配额对象"，也不准确。** `01_brief/quota.json` + `validate.py quota` 已经存在，管的是**人设构成**
+  （分段占比偏差），不管行为。两者不冲突，但方案里必须写清"配额有两个，别混"。
+
+### 12.1 先读到的现状（改之前的事实，不是推测）
+
+| 事实 | 位置 |
+|---|---|
+| 一人一份任务文件、所有问题一次答完；`answer_mode` 只影响"说话方式"，不影响轮次 | `run_survey.py` `render_task_md` / `style_block` |
+| 追问是 `06_analysis/followups.md`（OPTIONAL），不进评分、不进档案契约 | `run_store.py` `OPTIONAL` |
+| `qa_matrix.csv` 一题一行，`verify` 双向等号校验 | `run_store.py` 1383–1421 |
+| `STUDY_CONTRACT` 七项：personas / questions / scale / anchor id / anchor hash / embedding / is_true_ssr | `run_store.py` 1067 |
+| 逐人研究包 `03_research/research_pack.json` 已有"只给本人的资料"通道 | `run_survey.py` `build_research_block` |
+
+**结论：缺的仍然只有四个东西——轮次、主持人行为账、拒答、可回溯引语。** 其余（配额、长度预算、人设来源）都已存在或已在前几节做完。
+
+### 12.2 对象契约（三个新对象，一个都不多）
+
+| 对象 | 落盘 | 谁写 | 谁校验 | **谁能看见谁** |
+|---|---|---|---|---|
+| 提纲 | `01_brief/guide.json` | Agent（版本化） | `validate.py interview` | 主持人 + 全部受访者可见（同一份） |
+| 对话 | `04_interviews/transcripts/<pid>__w{n}.jsonl` | Agent 追加 | 脚本只读 + 哈希链 | **仅本人与本人那场的主持人** |
+| 探测账本 | `04_interviews/coverage.json` | **脚本从 transcript 推导** | 脚本 | 只读产物 |
+
+`guide.json`：
+
+```json
+{
+  "guide_id": "pricing-2026-12", "version": 1,
+  "questions_sha256": "与 01_brief/questions.json 内容哈希一致",
+  "topics": [{
+    "topic_id": "T1", "label": "现在这扇窗的状况",
+    "main_qids": ["q1", "q2"],
+    "probe_targets": ["具体是哪一段难受", "上一次发生是什么时候"],
+    "probe_depth_max": 3,
+    "off_limits": ["住址", "收入明细"]
+  }],
+  "global_off_limits": ["政治", "宗教"],
+  "stop_rules": {"max_turns": null}
+}
+```
+
+**`qid` 是全系统唯一的问句 id，不新开一套。** 追问不写进 `questions.json`，其 `ask_id` 由规则生成：
+`<qid>-p<k>`（如 `q2-p1`）。于是 `topic_id` 永远可由 `qid` 反查——`validate` 能查"每个 qid 在 guide 里
+恰好出现一次"（覆盖），也能查"这个 interview turn 的 qid 不在 guide 里"（跑题），两件事都不需要语义判断。
+
+`transcript` 每行（`prev` 是上一行原文的 sha256，第一行为空串）：
+
+```json
+{"turn":3,"wave":1,"speaker":"interviewer","kind":"probe","ask_id":"q2-p1","qid":"q2",
+ "topic_id":"T2","probe_level":1,"text":"你说的『怕拖工期』，具体怕哪一段？","prev":"..."}
+{"turn":4,"wave":1,"speaker":"respondent","kind":"probe","ask_id":"q2-p1","qid":"q2",
+ "topic_id":"T2","probe_level":1,"text":"怕拆旧完等窗那几天，家里没窗，灰全进来。","prev":"..."}
+```
+
+`kind` 只有 `main` / `probe` 两值（拒答不是 turn 类型，是 `status`）。`speaker` 只有 `interviewer` / `respondent`。
+
+`coverage.json`（脚本推导，Agent 不许手写）：
+
+```json
+{"by_topic": {"T1": {"asked": true, "main_turns": 2, "probe_level_reached": 2,
+                     "respondent_chars": 184, "status": "covered", "refusal_turns": []}},
+ "totals": {"turns": 18, "probes": 6, "refusals": 1,
+            "topics_total": 6, "topics_covered": 5, "topics_thin": 1},
+ "chain": {"ok": true, "files": {"p001__w1": "sha256:..."}},
+ "derived_from": ["transcripts/p001__w1.jsonl"]}
+```
+
+`status` 封闭四态：`covered` / `thin` / `refused` / `unasked`。`thin` 的判据写死：主问答了但
+`respondent_chars < min_answer_chars`，或 `probe_level_reached = 0` 而回答长度 ≥ 2 × 门槛（§12.3 最后一行）。
+
+**`min_answer_chars` 从 `04_interviews/responses.json` 骨架读**（`run_survey.py` 已逐人写入），
+脚本不自己猜、也不用全局 `--min-chars` 顶替——否则 `perfunctory` 的短答会被判成 `thin`，等于把配额判成缺陷。
+`chain` 必须**逐文件**记：一场访谈一个链，`coverage` 只是汇总，不能拿汇总值当链头。
+
+### 12.3 主持人 lint（去语义化后的最终表）
+
+`validate.py interview` 只做机械化关卡。**判"该不该追问""问得好不好"不在这里**，归 Agent 抽检。
+
+| 规则 | 机械定义 | 级别 |
+|---|---|---|
+| `leading_question` | 正则 `(是不是\|对不对\|你也觉得\|难道不).{0,12}(吗\|吧\|？)` | 阻断 |
+| `double_barreled` | 同一 interviewer turn 内疑问标记 ≥2 次（**不判是否指向同一 topic**） | 警告 |
+| `praise_token` | 词表 `很好\|太棒\|非常有意思\|说得对` | 警告 |
+| `echo_back` | interviewer turn 里含受访者上一 turn 的 ≥12 字连续原文 | 警告 |
+| `probe_overrun` | 该 `qid` 的 `probe_level > probe_depth_max` | 阻断 |
+| `off_limit_probe` | interviewer turn 命中该 topic 或全局的 `off_limits` 词表 | 阻断 |
+| `guide_drift` | `ask_id` 的 `qid` 前缀无法映射到任何 topic；或连续 3 turn 未知 | 阻断 |
+| `probe_skipped_on_long_answer` | `probe_level = 0` 且上一 responder turn 字数 ≥ 2 × `min_answer_chars` | 警告（事实，不判对错） |
+
+**明确不做**：`necessity`（这次追问是否必要）、`justified_skip`（该跳过时是否跳过）、`empathy`
+——外部那套五项二元标准里有两项靠人读，脚本不假装能查。
+
+### 12.4 负面能力：扩现有六态，不新建文件
+
+| 改动 | 内容 |
+|---|---|
+| 第七态 | `ANSWER_MODES` 加 `refusing`，`MODE_HINTS` 写"这个我不想细说，换个话题"，`MODE_LABELS` 写"拒答" |
+| 份额 | 新默认 `0.55 / 0.12 / 0.10 / 0.08 / 0.05 / 0.04 / 0.06`（从 deliberate 与 perfunctory 各让一点），和仍 = 1.0 |
+| 保底 | **七种模式不可能在 6 人里各占 1**：`n ≥ 7` 时每种至少 1 人；`4 ≤ n < 7` 时**至少保 `refusing` 与 `perfunctory` 各 1 人**，其余按最大余数补——否则 6 人时 `refusing = 0`，P0 测不到负面能力 |
+| 拒答上限 | `refusal_cap = 2`：`refusing` 人设最多拒 2 个 topic，其余照答。否则 8% 的人拒完全部，等于零数据 |
+| 记账 | 拒答记在 `coverage.by_topic[*].status = "refused"` + `refusal_turns`，不进 `qa_matrix` 的"未答" |
+
+份额走 `plan.json.answers.modes`，与现在同一条路；**不新增 `cooperation.json`**。
+
+### 12.5 引语溯源（含短回答规则）
+
+`verify` 新增：报告里 `>「…」——p003` 的引语，去标点与空白后必须满足
+
+1. 长度 ≥ `min(20, ceil(0.6 × 该 turn 净字数))`——短回答按比例，**不把敷衍型人设的引语全判死**；
+2. 是**某一个 respondent turn 的连续子串**——跨 turn 拼接、跨人设拼接必失败；
+3. 长度不足时记 `quote_short`（警告）而不是阻断，因为"答得短"本身不是造假。
+
+防不了的一件事写在文档里：**挑最极端的一句**。选摘偏差只能靠抽检。
+
+### 12.6 兼容与迁移（硬线 1：不破坏已归档 run）
+
+| 点 | 现在 | v2 |
+|---|---|---|
+| `responses.json` | 独立维护 | **由 transcript 派生**：`response` = 该人设全部 respondent turn 拼接；`qa[]` 按 `qid` 归并（多个 probe 的文本并入同一 qid） |
+| `qa_matrix.csv` 行数 | 双向严格等于 `responses.qa` 条数 | 改为"**≥ 题数**，且每个 `qid` 在 `questions.json`/`guide.json` 里查得到；行上 `probe_level` 记到第几层" |
+| 旧档案 | 无 `transcripts/` | `run.json.interview_mode` 默认 `false`；无该键即不检 transcript 与引语，**不追溯判死** |
+| CLI | — | 只加 `--dialogue` / `--wave`，不改任何既有参数语义 |
+| 目录 | — | 新增 `04_interviews/transcripts/`，只在 `interview_mode=true` 时进 `REQUIRED` |
+
+### 12.7 轮次预算（v1 的 12/10 算不出来）
+
+`stop_rules.max_turns` 缺省时按 `len(topics) + Σ probe_depth_max` 算（6 个 topic × 各 3 层 = 24），
+不写死 12。**有效深度 = `min(topic.probe_depth_max, --max-probes)`**：单题上限与逐 topic 上限取小，
+不是两套各算各的。`--max-probes` 默认 10（与外部产品口径一致），`--max-turns` 是整场上限，
+两者不再互相覆盖。超预算时停在当前 topic 结束处，并在 `coverage.totals` 记 `truncated_by: "max_turns"`。
+
+### 12.8 分期与验收
+
+| 期 | 内容 | 验收（必须真跑） |
+|---|---|---|
+| **P0** | 12.2 三个对象 + 12.3 lint + 12.5 引语 + 12.6 迁移 + `guide_sha256` 进 `STUDY_CONTRACT` | 12 人跑通，**每场覆盖全部 topic 且每 topic 至少一层追问**（6 topic × 主问 + 1 层 ≈ 12 turn；只跑 8 turn 覆盖率必然不足，不算过）；lint 拦下一句诱导提问；**伪造一句引语，`verify --strict` 必须拦**；删一行 transcript，哈希链必须报；同一 `personas.csv` 两次分配模式完全一致 |
+| **P1** | 12.4 第七态 + `refusal_cap`；人格回溯（BFI-10 中译 10 题）；跨人设余弦矩阵 | 6 人与 12 人各跑一次，`refusing` 都 ≥ 1；换一个人设集，同 `pid` 的模式不变；矩阵能发现"12 个人其实一嘴"（平均余弦 > 0.85 时警告） |
+| **P2** | 外部标尺自检（Twin-2K-500 复现 ~70%） | 复现不了，说明管线本身有问题——这条只是方法级，不能当本研究的 `measured` |
+
+**P0 不碰 `score_ssr.py`**：SSR 吃的是自由文本，多轮只改变文本长度，不改变"文本→锚定句"的口径。
+
+### 12.9 成本与规则修订
+
+逐 turn 驱动把"1 人 1 次"变成"1 人 8–24 次"。12 人 × 平均 12 turn ≈ 150 次子代理续跑，token 约现在的 **6–8 倍**；
+`estimate_tokens` 要按 `--max-turns` 估，先 12 人试跑再放量。
+
+**两处规则已同步修订（2026-12-07，你确认后落地）：**
+
+1. `AGENTS.md` 第六节的验收口径已改成"单轮 10–15 人；**对话模式按第十二节的验收口径**——12 人，每场覆盖全部 topic 且每 topic 至少一层追问"，并写明"只跑通 8 turn 不算"。
+2. `AGENTS.md` 的不可削减表已加一条说明：**「第几轮」这一格现在是空的**，档案里没有 turn 概念，`verify` 查不出"第几次被追问才说出这句话"；偏差表最后一行同时注明"这也是「第几轮」为空的原因"。规则不再 oversell。
+
+### 12.10 明确不做
+
+- 语音 / 视频 / 打断 / 停顿：多模态不在文本管线里；
+- SOTOPIA 式开放社交：访谈是有目标的单向采集；
+- 自动改人设 / 自动优化提纲：破坏可复现，改提纲 = 换研究对象；
+- 让 LLM 给"像不像真人"打分：要训练奖励模型，本地做不到；只做机械可算的指标；
+- `necessity` / `justified_skip` / `empathy` 三项：必须人读，脚本不假装能查。
+
+### 12.11 风险
+
+1. **逐 turn 会让受访者越来越"在配合访谈"**（像在考试）。用 `refusing` / `perfunctory` 配额与长度预算硬压，不靠提示词。
+2. **人设深度是天花板**：没有 `02_personas/src/<pid>.md`，做完 P0/P1 也只得到"更会说话的问卷"。
+3. **引语溯源只防编造与拼接，防不了挑最极端的一句**；选摘偏差仍需抽检。
+4. **哈希链挡不住"从一开始就编"**：它只保证档内一致，不保证内容为真——真不真由人设等级与披露承担。
+
+### 12.12 一句话
+
+前三节把"数"做对了；这一节让"话"变真。
+而"真"的上限不在对话机制，在**人设里有没有具体经验可讲**——`personas_src` 是唯一能把天花板抬起来的东西。
