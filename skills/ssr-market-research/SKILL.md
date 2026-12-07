@@ -286,7 +286,8 @@ python $S/run_survey.py \
 
 - 产物：`tasks/<pid>.md`（一人一份）、`results/`、`manifest.json`（含 token 估算与资料覆盖）。
 - **逐题作答是硬要求**：任务文件里每个问题前标 `[q1] [q2]`…，子代理必须把题号原样抄进 `qa[].qid`，逐题各写一段 `answer`，再把各题按序连成整段 `response`。`qa` 给附录表格，`response` 是评分唯一输入；子代理漏写 `response` 时脚本按骨架题序代拼，写了就照用（所以别只写一半）。题号被改成 `Q1` 或漏掉，`collect` 只是告警、`verify` 会直接阻断。漏题写「说不清」，不许合并或留空。
-- **为什么回答不会千篇一律**：每轮给一条情境示例，情境由子代理自己写，不从固定池里抽。带 `--plan` 时额外注入三样东西：**这次判断要看的判据**（每人都要谈到）、**这一人的回答方式倾向**（认真算账/凭感觉/跟风/习惯/受限/敷衍，按人设 id 稳定分配）、**联网核实规则**（`web_check: true` 时每轮末尾写 `【核实过】事实｜来源 域名` 或 `未查到`/`未联网`）。回答方式只是倾向，情境明显不同就按情境走；敷衍者最低字数降为 120。
+- **为什么回答不会千篇一律**：每轮给一条情境示例，情境由子代理自己写，不从固定池里抽。带 `--plan` 时额外注入三样东西：**这次判断要看的判据**（每人都要谈到）、**这一人的回答方式倾向**（认真算账/凭感觉/跟风/习惯/受限/敷衍/拒答，按人设 id 稳定分配）、**联网核实规则**（`web_check: true` 时每轮末尾写 `【核实过】事实｜来源 域名` 或 `未查到`/`未联网`）。回答方式只是倾向，情境明显不同就按情境走；敷衍者最低字数降为 120。
+- **七种倾向，`refusing`（拒答）是第七种**：它会推掉个别话题（收入明细、家里矛盾、被坑的经历），说「这个我不想细说，换个话题」。人少也保得住：`n ≥ 7` 每种至少 1 人，`4 ≤ n < 7` 至少保 `refusing` 与 `perfunctory` 各 1 人。**拒答上限 2 个 topic 只写进主持人任务卡，不写进受访者的提示**——把可数的配额告诉受访者，它每轮都会附一句「本场拒答计数：1/2」，回答就变成了对自己配合度的汇报。**它只在 `--dialogue` 下生效**：问卷与联合访谈一次答完，没有 `refused` 那一行可标，拒答句会被当成普通短答进评分，所以那两种模式把拒答份额并回认真算账（输出里 `refusing_downgraded: true`）。
 
 ```text
 # 6b 逐个生成子代理（一人一个，绝不合并）
@@ -323,6 +324,85 @@ python $S/collect_interviews.py \
 4. **边界**：追问只进**定性分析**，**不进评分**（`score_ssr.py` 只吃主回答，合流也不会把追问当 replicate）；追问是访谈员行为，发生在合流之后，与"一人一子代理独立作答"的铁律不冲突——它是受控例外，如同联合访谈。
 
 **多轮 ≠ 追问**：多轮（`--replicates`）是**独立重答**——每轮换情境把全部问题再答一遍，目的是测稳定性；追问是**顺着上一答深挖**，目的是挖深度。两者目的相反、机制分开，追问对不得混进 replicate，多轮也不许因为"要追问"就破坏各轮独立性。
+
+### 6e 对话模式：逐轮访谈（要"像访谈"而不是"像问卷"时用）
+
+问卷模式是"一人一份任务、一次答完"。对话模式把一场访谈拆成逐轮：**主持人每次只问一句，受访者只看见那一句**。它不是问卷的增强版，两者回答形态不同，**不能放进同一个 study 比较**（`study check` 会拦）。
+
+四个对象，一个都不能少：
+
+| 对象 | 位置 | 谁写 | 谁能看见 |
+|---|---|---|---|
+| 提纲 | `01_brief/guide.json` | Agent | **只有主持人**；所有场次共用同一份，但**受访者看不见提纲**（看见了就不是访谈，是背台词） |
+| 对话记录 | `04_interviews/transcripts/<pid>__w<n>.jsonl` | 主持人（Agent）追加 | **仅本人与本人那场的主持人** |
+| 探测账本 | `04_interviews/coverage.json` | **脚本从 transcript 推导** | 只读 |
+| 答题方式 | 现有 `ANSWER_MODES` 七态（含 `refusing`） | 脚本确定性分配 | 只读 |
+
+```bash
+# 1) 写提纲并过机器关（qid 必须来自 questions.json，且每题只挂一个 topic）
+python $S/validate.py interview --guide "$RUN/01_brief/guide.json" \
+  --questions "$RUN/01_brief/questions.json" --strict
+
+# 2) 建档时声明对话模式，并把提纲哈希写进 run.json
+python $S/run_store.py init --run-dir "$RUN" --dialogue --guide "$RUN/01_brief/guide.json" ...
+
+# 3) 生成**主持人**任务卡（一人一场，不是一人一份问卷）
+python $S/run_survey.py --dialogue --guide "$RUN/01_brief/guide.json" \
+  --questions "$RUN/01_brief/questions.json" --plan "$RUN/01_brief/plan.json" \
+  --min-answer-chars 300 --tasks-dir "$RUN/04_interviews" \
+  --out "$RUN/04_interviews/responses.json"
+
+# 4) 访谈跑完后：从 transcript 派生 response/qa，并生成探测账本
+python $S/collect_interviews.py --responses "$RUN/04_interviews/responses.json" \
+  --transcripts "$RUN/04_interviews/transcripts" \
+  --guide "$RUN/01_brief/guide.json" --plan "$RUN/01_brief/plan.json" \
+  --audit-out "$RUN/04_interviews/audit.json" --strict
+```
+
+**主持人的铁律**（`tasks/<pid>.md` 里逐条写着，机器会拦）：
+
+- 一轮只问一句：一句话两个问号就是问了两件事，拆开；
+- **追问发给同一个人设的同一个会话**（续接，别每轮新建）：新会话的受访者不记得刚说过什么，
+  那层追问只是另一个人重新编一个答案。脚本查不出区别，但数据真假全靠它；
+- 不许诱导（`你是不是也觉得…`）、不许赞美（`说得对/很好`）、不许复述受访者 ≥12 字原文再问（回声道会抬高认同）；
+- 不许问提纲里标的禁区词；单题追问层数 ≤ `probe_depth_max`；
+- 他明确拒答（"这个我不想细说"）时，`respondent` 那行加 `"refused": true`，**不要换个说法再问一遍**；
+- 受访者的话**一字不改**写进 transcript，不润色、不缩写。
+
+**一个 run 只放一波。** `--wave` 只改 transcript 的名字与行内波次，`responses.json` / `coverage.json` / `qa_matrix.csv` 都是**一个 run 一份**：在同一个 run 里跑第二波会把第一波的骨架与账本覆盖掉，而第一波的 transcript 还在——看起来齐备，实际没进本轮评分。前后测按 `references/RESEARCH_PLAYBOOKS.md` 5.2 开两个 run 目录，用 `analyze --against` 比位移。
+
+**`ask_id` 只有一个命名规则**：主问 = `qid` 本身；第 k 层追问 = `<qid>-p<k>`。于是 `topic_id` 永远能由 `qid` 反查提纲——"覆盖"和"跑题"都不需要语义判断。
+
+**transcript 不要写 `prev`。** 哈希链由 `collect_interviews.py` 封存：它读一遍对话、按实际行内容补齐 `prev` 并原地重写。LLM 算不出 sha256，手写的链必然对不上，一断整份档案就废了。**代价要记住**：封存之前的历史无法回溯发现（那时还没有链）；封存之后**改、插、删**任何一行，`validate.py interview` 与 `verify` 都会报 `chain_broken`。
+
+封存可以反复跑，四态里三态是正常状态：`sealed`（首次补齐；**已封一截又接着往下写**也走这态，只给尾部补链，已封存的字节一个不动，`appended` 报接了几行）→ `already_sealed`（此后每次重跑，文件与哈希都不动）→ `broken`（改过、插过、删过，不猜）。所以**先 lint 再封存是正常顺序**：未封存的档案在 `validate.py interview` 里只记一条 `transcript_unsealed` 警告；封了一半又续写的记 `transcript_unsealed_tail`——链还不存在，查不出篡改是事实，不是错误。
+
+**中途跑过一次 `collect` 不会毁档案**，你可以接着把这场访谈谈完；但**只能往后追加**：在已封存段里插一行、改一行、删一行，`prev` 立刻对不上，整份判 `broken`，补不回来。
+
+**`turn` 数行，`exchanges` 数轮。** 一轮问答 = 你问一句 + 他答一句 = transcript 里 **2 行**。预算 `--max-turns` 按**轮**算（6 主问 + 6 次追问 = 12 轮 = 24 行），`coverage.json` 的 `totals` 两个数都报。只看其中一个会把合规访谈读成超支一倍。
+
+`coverage.json` 的 `status` 是封闭四态，判据全是数出来的：
+
+| status | 判据 |
+|---|---|
+| `covered` | 有回答，净字数达到该人设的门槛，且（净字数 < 2× 门槛时）至少一层追问 |
+| `thin` | 净字数低于门槛；或长回答（≥2× 门槛）却零追问 |
+| `refused` | 该题只出现过 `refused: true` 的回答 |
+| `unasked` | 提纲里有这个 topic，但一行回答都没有 |
+
+拒答记在 `coverage`，**不进 `qa_matrix` 的"未答"**——拒答不是缺失，混为一谈会把 8% 的拒不回答算成数据缺口。
+
+**多个受访者怎么折成一个 topic 状态**：先在人设内把该 topic 的几道题折成一个判定（题级好坏不互相抵消），再跨人设取**多数**、平票取更差的那个。所以 `by_topic` 里除 `status` 外还有三个纯计数字段，别只看 `status`：
+
+- `persona_status`：`{"covered": 11, "thin": 1}` —— 几比几；
+- `thin_personas`：`["p002"]` —— 是谁薄了；
+- `totals.topics_with_gap`：有几个 topic 有人没达标 —— 多数派不会把个体缺口吃掉。
+
+**`thin` 是字数代理，不是质量判断。** 12 人真跑里有一个反例：p002 每题 72–114 字（门槛 120），差 6 个字被判薄，但它答的是「大概五点多到七点多吧，那阵最难受」「本来想的就是六百到九百一平」——时间窗、价格带全是具体的。`thin` 的正确读法是"这题短到没法单独支撑结论"，不是"这个人敷衍"。据此调门槛是指标迁就数据，不要做。
+
+**引语必须能溯源**：报告里写 `>「原话」——p003`，去标点后必须是 `p003` **某一条回答的连续子串**，长度不小于 `min(20, 0.6×该轮净字数)`。跨轮拼接、跨人设拼接、润色过的句子都会让 `verify` 直接阻断（长度不足只记 `quote_short` 警告，因为"答得短"不是造假）。它防不住"只挑最极端的那一句"——选摘偏差只能靠抽检。
+
+**成本**：逐轮把"1 人 1 次调用"变成"1 人 8–24 次"。12 人 × 平均 12 turn ≈ 150 次子代理续跑，token 约为问卷模式的 **6–8 倍**；`manifest.json` 里的 token 估算已按 `--max-turns` 算。先 12 人试跑，再放量。
 
 ### 7. 真正的 SSR 评分
 
@@ -553,13 +633,16 @@ output/runs/<run_id>/
   01_brief/plan_check.json         计划自检报告（validate plan --report，归档必填）
   01_brief/questions.json          本次问题清单（我写，归档必填）
   01_brief/disclosure.json         披露清单：六要素 + 具名复核人（新档案必填）
+  01_brief/guide.json              访谈提纲：topic / 主问 / 追问方向 / 禁区 / 层数上限（对话模式下必有）
   01_brief/quota.json              设计配额（我写，可选）
   01_brief/joint_groups.json       联合访谈分组（可选，需要组内协商时我写）
   02_personas/personas.csv         人设库（字段可扩展，复用即复现）
   02_personas/personas_meta.json   人设来源等级 A/B/C（新档案必填，缺省按 C）
   03_research/research_pack.json   逐人 brief + 片段（可选，我检索并写）
-  04_interviews/tasks/*.md         一人一份子代理任务（J* 为联合访谈任务）
-  04_interviews/results/*.json     子代理原始输出
+  04_interviews/tasks/*.md         一人一份子代理任务（J* 为联合访谈任务；对话模式下是**主持人**任务卡）
+  04_interviews/results/*.json     子代理原始输出（对话模式不产生）
+  04_interviews/transcripts/*.jsonl  对话模式的逐轮记录 <pid>__w<n>.jsonl（模式下必有，逐行带哈希链）
+  04_interviews/coverage.json      探测账本：逐 topic 四态 + 拒答 + 逐文件链（对话模式下 collect 生成，必有）
   04_interviews/prompts.jsonl      每轮完整提示词（可选）
   04_interviews/responses.json     合并后的回答（response 供评分，qa 为逐题，归档必填）
   04_interviews/qa_matrix.csv      逐题问答矩阵（collect 生成，一题一行，Excel 可开）

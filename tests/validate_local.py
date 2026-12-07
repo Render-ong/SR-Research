@@ -58,6 +58,7 @@ REQUIRED_SKILL_FILES = [
     "templates/disclosure.json",
     "templates/personas_meta.json",
     "templates/calibration_baseline.example.json",
+    "templates/guide.json",
     "examples/product_concept_test.md",
     "examples/pricing_research.md",
     *[f"scripts/{name}" for name in SCRIPTS],

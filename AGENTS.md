@@ -54,12 +54,12 @@ WorkBuddy 的 agent 天生就会读文件、联网检索、写长文本、起独
 
 | 项 | 一旦省掉的后果 | 守它的地方 |
 |---|---|---|
-| **隔离** | 串扰让整批结论作废，而且看不出来 | `run_survey.py` 一人一份任务文件；`collect_interviews.py` 跨人雷同拦截 |
-| **可复现** | 半年后算不出同一个结论 | `personas.csv` 原样复用、固定种子、嵌入模型与锚定版本入档 |
-| **档案完整性** | 结论追不到「谁说的、看到什么、第几轮、多少分」 | `run_store.py` 的 `REQUIRED` / `verify --strict` |
+| **隔离** | 串扰让整批结论作废，而且看不出来 | `run_survey.py` 一人一份任务文件；对话模式下**受访者只看得见当轮那一句**，看不见别的问题、别人的回答；`collect_interviews.py` 跨人雷同拦截 |
+| **可复现** | 半年后算不出同一个结论 | `personas.csv` 原样复用、固定种子、嵌入模型与锚定版本入档；`guide_sha256` 进 `STUDY_CONTRACT`，提纲改了就不能跟旧 run 比 |
+| **档案完整性** | 结论追不到「谁说的、看到什么、第几轮、多少分」 | `run_store.py` 的 `REQUIRED` / `verify --strict`；对话模式另有逐行哈希链 + `coverage.json` + 引语连续子串比对 |
 | **披露** | 合成被当成真人，就是误导 | `01_brief/disclosure.json` 六要素 + 具名复核人，`verify` 与档案交叉核对；报告须有「披露」一节 |
 
-**「第几轮」这一格现在是空的。** 档案里还没有 turn 概念，`verify` 查不出"第几次被追问才说出这句话"——读者只能看到一个摊平的总回答。这是真实偏差，不是措辞问题：登记在偏差表最后一行，随对话层落地才兑现。
+**「第几轮」这一格现在是通的**（P0 已兑现）：transcript 每行带 `turn`，`qa_matrix` 带 `probe_level` 列，`coverage.json` 记每人是第几层被追问才说出来的。**但只对对话模式成立**——问卷模式的老档案仍是摊平的总回答，`probe_level` 为空，不追溯性补造。
 
 刻意走捷径时留一行注释，半年后靠它找回来：
 
@@ -101,7 +101,22 @@ WorkBuddy 的 agent 天生就会读文件、联网检索、写长文本、起独
 | 真人校准达成率 / 天花板 | 已做且**不可伪造**：`calibrate.py` 的 `measured` 需 `real.json` 带 provenance（source / method / n_human≥20 / collected_at / reviewed_by）且 ≥10 个概念的重测两波；缺 provenance 一律降回 `assumed`；示例模板带 `synthetic_example`，传进去直接拒绝；达成率 >1 判 `降级` 不判 `通过`；≥20 概念时用留出集判 | 仍无真实基准数据（有机制、无数据），报告必须写「未校准」 | — |
 | 披露六要素 + 具名复核人 | 已做：`run_store.py init` 给新档案盖 `disclosure_required`，`verify` 查 `01_brief/disclosure.json` 六要素 + `reviewer.name`（占位名如「待定」直接阻断），并与 `scores.json` / `run.json` / `personas_meta.json` 交叉核对；旧档案没有该键，不追溯性判死 | — | — |
 | 人设来源 A/B/C 分级 | 已做：`02_personas/personas_meta.json` 声明 grade，`analyze` 写入 `summary.personas_source` 并按等级发警告，`verify` 要求报告写「人设来源等级」；C/未声明时报告出现「具有代表性」等主张即阻断 | 分级依据本身仍需人判断 | — |
-| 访谈是**对话**，不是问卷 | **未做**：一人一份任务文件、全部问题一次答完；`--replicates` 是独立重答；追问写在附录且不进评分。**这也正是上表「第几轮」那一格为空的原因** | 缺三样：turn（`transcripts/<pid>__w{n}.jsonl`）、主持人行为账（`validate.py interview` 的机械 lint）、可回溯引语；另缺拒答（现有 `ANSWER_MODES` 六态无 `refusing`）。**已有因而不必新建**：行为配额与长度预算（`ANSWER_MODES` + `min_answer_chars`）、人设构成配额（`01_brief/quota.json`）。方案见 [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md) 第十二节 v2（含 12 处审计修订） | P0 |
+| 访谈是**对话**，不是问卷 | **P0 已做**：`run_survey.py --dialogue` 发主持人任务卡（提纲 / 一轮怎么做 / transcript 格式 / 硬规则 / 预算 / 收尾），主持人逐轮一句、受访者只看得见当轮那一句；`04_interviews/transcripts/<pid>__w{n}.jsonl` 逐行落 turn + speaker + kind + ask_id + probe_level，封存时加哈希链；`validate.py interview` 查提纲契约 + 8 条主持人机械 lint；`collect_interviews.py` 从 transcript 派生 `response` / 逐题 `qa`（含 `probe_level` 列）并生成 `coverage.json` 四态账本；`run_store.py verify` 查引语溯源。**第七态 `refusing` 已做**（P1 的一半，见下两行） | `guide_sha256` 只进 `STUDY_CONTRACT`，未进 `run.json` 的 study 比对之外的层级 | P1 |
+| 负面能力：拒答要能被测到 | **已做，但只在 `--dialogue`**：`ANSWER_MODES` 七态（含 `refusing`），份额 `0.55/0.12/0.10/0.08/0.05/0.04/0.06` 合计 1.00；`n ≥ 7` 每种至少 1 人、`4 ≤ n < 7` 至少保 `refusing` 与 `perfunctory` 各 1 人（保底项只在 >1 时才被借；非保底项优先牺牲份额最小的那个，否则 n=4 保两次底会把 `deliberate` 抽成 0）。**导入期 `check_mode_tables()` 自检**：三张表与 `ANSWER_MODES` 不一致、或份额不为 1 时直接抛错——少一项的后果是那个模式静默分到 0 人。份额表另有入口校验（未知键 / 负值 / >1 直接 `SystemExit`） | **问卷模式（含联合访谈）没有 `refused` 通道**：拒答句会被当成普通短答写进 `response`，再被评分当成真实态度，账本里查不到。所以非对话模式把 `refusing` 份额并回 `deliberate` 并报 `refusing_downgraded`——分到了人却记不了账，比不分更糟；份额与保底只在**分配**这一步成立，人设可以不照做（与"字数门槛按被分配的模式取"同一个漏洞）；三处脚本各有一份枚举（`run_survey` / `validate` / `collect`），靠 `tests/test_pipeline.py` 的断言对齐 | — |
+| 拒答上限 `refusal_cap = 2` | 已做：写进主持人任务卡；`collect` 数出每人拒了几个 topic（`audit.coverage.refusal_topics`），超限另记 `refusal_over_cap` 并发警告。真跑实测：拒 2 个不告警、拒 3 个告警 | **脚本拦不住正在进行的访谈**，只能在事后数；且这个数字**不写进受访者的提示**——写进去它每轮都附「本场拒答计数：1/2」，回答变成配合度汇报（§12.9f） | — |
+| 引语可溯源 | 已做：`run_store.py verify` 用 `>「…」——p003` 抽引语，去标点空白后必须是该人**某一句**受访者原话的**连续子串**；长度下限 `min(20, ceil(0.6 × 该句净字数))`，低于下限只警告 `quote_short`（改写不是伪造） | 跨轮拼接（两句各取一半）会被判 `not_found` 而阻断——**这是故意的**，不改 | — |
+| 话题覆盖由脚本推导 | 已做：`coverage.json` 由 `collect_interviews.py` 从 transcript 生成，`status` 封闭四态 `covered / thin / refused / unasked`。折算是两段：**先在人设内把该 topic 的几道题折成一个判定**（题级好坏不互相抵消），**再跨人设取多数、平票取更差**；`verify` 读 `topics_covered == 0` 即阻断，且要求账本带 `guide_given: true`——没有对照提纲的账本是空账，"全覆盖"与"一个没问"在文件里长得一样。 | 少数派缺口不靠 `status` 表达，靠 `persona_status`（几比几）、`thin_personas`（是谁）、`totals.topics_with_gap`（几个 topic 有人没达标）。**跨人设取"最差"是错的**：12 人里有 1 个短答就会把 6 个 topic 全判 `thin`，再撞上 `verify` 的阻断，一场 11/12 饱满的访谈被判成"没问出可用内容"（12 人真跑实测，见 `docs/ARCHITECTURE_PLAN.md` §12.9e） | — |
+| 同名指标不许量两件事 | 已做：`validate.py interview` 的 `topics_covered` 改名 `topics_reached`（判据是"问到且未拒"，不是"答够"）。此前它与 `coverage.json` 的 `topics_covered` 同名不同义，同一份归档一个报 6、一个报 0 | — | — |
+| `thin` 是字数代理，不是质量判断 | 已登记：12 人真跑的反例 p002 每题 72–114 字（门槛 120），差 6 字判薄，但内容具体到时间窗与价格带。**不据此调门槛**（那是指标迁就数据） | 读法固定为"这题短到没法单独支撑结论"，不是"这个人敷衍"；报告措辞须照此 | — |
+| 字数门槛按什么取 | 现状：`min_answer_chars` 按**被分配的作答模式**取（`perfunctory` = 120，其余 300），在 `run_survey.py` 逐人写进骨架 | **模式只是一句指令，人设可以不照做**：p002 被指派 `perfunctory` 却答得配合，门槛按 120 而非 300 算，判定随之偏离实际行为。改口径会动到所有历史归档的账本结论，故本轮只登记不改 | P2 |
+| 哈希链 `prev` 由谁写 | **偏离方案 v2**：方案原文要求「主持人每行自己写 `prev`」。**LLM 算不出 sha256**，照这个写必然整链崩，所以改为 **`collect_interviews.py` 封存时才补 `prev`**（`seal_transcript()` 读文件、逐行加 `prev`、原地重写，三态 `sealed / already_sealed / broken`，其中 `sealed` 也覆盖"已封一截又续写"，用 `appended` 报接了几行）。主持人任务卡里明令「**不要写 `prev`**」 | 代价：封存前的历史无法回溯审计——`prev` 是封存那刻算的，不是写下那刻算的。改一行 transcript 仍会被抓（封存后），但「封存前就已被人改过」这件事，这套机制查不出来 | — |
+| 双管问题怎么数 | **偏离方案 v2**：方案原文按「疑问词表 + 问号」计数。实测**每句正常中文提问都带 `什么/哪/怎么`**，按词表计数 3/3 全误报，于是收窄为**只数 `？`/`?`**：两句以上问号才算双管（`double_barreled`，只警告不阻断） | 「一句里塞两个诉求但只有一个问号」查不出来——这属于语义判断，脚本不碰，归主持人 lint 之外的人审 | — |
+| 一次访谈算几个 turn | 已统一：**`turns` 数行，`exchanges` 数轮问答**。预算 `--max-turns` 按轮算（6 主问 + 6 次追问 = 12 轮），`coverage.totals` 两个都报（12 轮 = 24 行），任务卡写明「一轮 = 2 行」 | — | — |
+| 未封存的 transcript 算不算错 | 已分开：全无 `prev` = **未封存**，只警告 `transcript_unsealed`（主持人按任务卡本来就不写 `prev`）；**封了一截、尾部没 `prev`** = 中途 collect 过又接着写，警告 `transcript_unsealed_tail`，下次 collect 把尾部接进链；`prev` 与上一行对不上、或"有 prev/无 prev"交替出现 = 插入/删改，阻断 | — | — |
+| 已封存档案重跑 `collect` | 已做：三态 `sealed / already_sealed / broken`，第二次起走 `already_sealed` 且哈希不变。**判"写过 prev"要看键在不在，不看值**——链首行 `prev` 是空串，按真值数会把它当成"没写"，于是同一份档案只能 collect 一次 | — | — |
+| 封存后还能不能接着写 | 已做：**能**，但只认"追加"。前缀自洽 + 尾部无 `prev` → `sealed`（`appended` 报接了几行），已封存的字节一个不动；中间插行、改已封存行、删行仍然 `broken`。不这么做的话，中途跑一次 `collect` 就把整场判死，断点续跑（`run_survey --resume` 本来就支持）直接作废 | 追加与"插到末尾"在字节上不可区分——真正的防线是 `turn` 必须严格递增（`turn_not_monotonic`）与 `coverage` 的 turn 数核算 | — |
+| 追问是不是**真追问** | 已写进任务卡 §四与 `SKILL.md` §6e：追问必须发给**同一人设的同一会话**（续接），每轮新建子代理时受访者不记得上一轮 | **脚本查不出来**：transcript 只能证明两句前后相邻，不能证明后一句记得前一句。12 人真跑靠续接同一会话才拿到真追问（p001 因此能分清「整块晃」与「缝里抖」） | — |
+| 受访者会不会跑出角色 | 已登记：约 12 轮后开始配合"访谈任务"本身——p009 加「【我这样说对吗？】」、p011 写「（说明：本轮只作为受访者作答，未改动任何文件。）」。两句**原样留在档案里**，改写就是伪造 | 无自动检测（属语义）；只能靠 `probe_depth_max` 限长 + 人工抽检 | P2 |
 
 缺口（G-1 study 层 / G-2 不确定性层 / G-3 校准层 / G-4 规矩层）的定义与改造路径见
 [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)。**按缺口改，八条一起消失；按条改，就是八个补丁。**
@@ -123,13 +138,15 @@ WorkBuddy 的 agent 天生就会读文件、联网检索、写长文本、起独
 
 | 脚本 | 只做 | 绝不做 |
 |---|---|---|
-| `validate.py` | 机械关卡：格式、枚举、覆盖、可比性、题级分诊、锚定体检 | 不判断研究设计好不好，不判锚定句的语义强度与刻度等距 |
-| `run_survey.py` | 扇出成一人一份任务文件，断点续跑 | 不写问题、不写人设、不写简报 |
-| `collect_interviews.py` | 唯一合流点：回填 `response` 与逐题 `qa`、体检 | 不改写任何回答，不做归一化 |
+| `validate.py` | 机械关卡：格式、枚举、覆盖、可比性、题级分诊、锚定体检；`interview` 子命令做提纲契约 + 主持人行为 lint（字符串匹配、计数、枚举、前缀映射） | 不判断研究设计好不好，不判锚定句的语义强度与刻度等距，**不判一句提问「是不是真的在追问」**（只认 `ask_id` 的 `-p<k>` 后缀） |
+| `run_survey.py` | 扇出成一人一份任务文件，断点续跑；`--dialogue` 时改成**一场访谈一份主持人任务卡** + 轮次预算 | 不写问题、不写人设、不写简报，不替主持人决定问什么 |
+| `collect_interviews.py` | 唯一合流点：回填 `response` 与逐题 `qa`、体检；对话模式下**封存哈希链**、从 transcript 派生回答、生成 `coverage.json` | 不改写任何回答，不做归一化，**不判定某句算不算覆盖**（覆盖按 `ask_id` 反查 `topic_id`，是映射不是裁量） |
 | `score_ssr.py` | 嵌入 → 相似度 → PMF | 不让模型报分、不静默降级、不做 fallback 兜底 |
-| `run_store.py` | 建档、统计事实、完整性校验、打包、study 前提校验 | 不写结论、不写措辞、不写建议，不跨方案比较 |
+| `run_store.py` | 建档、统计事实、完整性校验、打包、study 前提校验；`verify` 查引语溯源与提纲哈希 | 不写结论、不写措辞、不写建议，不跨方案比较 |
 | `compare_stimuli.py` | 配对整簇重抽、`P(rank1)`、`mdd`、排名三态 | 不写"哪个更好"，只给可检出的差异与三态判定 |
 | `calibrate.py` | 四指标、天花板来源、留出、四态结论 | 不把假设写成实测，不写"准确率" |
+
+**对话模式没有加第八个脚本。** 提纲契约归 `validate.py interview`（已是机械关卡），封存与派生归 `collect_interviews.py`（已是唯一合流点），引语扫描归 `run_store.py verify`（已是完整性校验）。按根规则 C 试过「加子命令」这条路，够用，所以不加新文件。
 
 新脚本要出现，必须能塞进这张表，且不破坏上面任何一行。塞不进去，说明它其实是 Agent 的活。
 
@@ -144,6 +161,13 @@ python tests/validate_local.py                       # frontmatter / 头像 / �
 
 再加**一次真实小样本**：**单轮模式 10–15 人**；**对话模式按第十二节的验收口径**——12 人，每场覆盖全部 topic 且每个 topic 至少一层追问（只跑通 8 turn 不算，覆盖率会明显不足）。脚本绿不等于管线通。
 **没跑过一次端到端，不算改完。**
+
+**对话模式 12 人真跑：已跑过（2026-12-07 夜，记录见 `docs/ARCHITECTURE_PLAN.md` §12.9e）。**
+12 人 × 6 topic ×（主问 + 1 层追问）= 288 行；12/12 场都覆盖全部 topic 且每题都有追问；11/12 达标，p002 因 72–114 字低于其 120 字门槛判 `thin`（原因与处理见偏差登记）。
+两条对抗验收也是真跑的：伪造引语被 `verify --strict` 拦住；删一行 transcript 报 `chain_broken` 且审计判 `invalid`。
+**这份归档不能当"绿灯样本"引用**：里面故意留了一句真诱导提问（p009 那场），所以 `validate.py interview --strict` 恒为 `blocked`——它是"阻断路径确实会阻断"的活证据，不是待修的 bug。
+
+**改了评分/分析链路时，别只用 `--backend fallback`**：追加一次 `score_ssr.py --backend local`（依赖见 `requirements.txt`，模型命中本地缓存即离线可用）。fallback 是词典近似，`is_true_ssr: false`，它能证明"文件接得上"，证明不了"分数算得对"。2026-12-07 夜已在这份 12 人归档上跑通一次真值（`mean 2.4275`、`ci95 [2.3565, 2.499]`、`mdd 0.1028`，记录见 §12.9g），**但它仍未校准**——`ρ` 是假设值。
 
 > 历史教训：`SKILL.md` 的 frontmatter 里一个未加引号的 `": "` 让整个专家包被判资产无效。校验器拦得住，别去试探它。
 

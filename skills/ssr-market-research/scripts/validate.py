@@ -11,6 +11,7 @@ plan.json, so a study has exactly one contract.
     validate.py compare   are two score files comparable?
     validate.py triage    can AI answer each question at all (four states + veto codes)
     validate.py anchors   does the ruler contain the measured thing, and does it run one way
+    validate.py interview guide contract + interviewer lint + transcript hash chain
 
 Everything reported here is deterministic: string membership, proportions,
 term coverage. It cannot judge whether a criterion really supports the
@@ -35,7 +36,8 @@ DECISION_UNITS = ("individual", "couple", "household", "organization", "communit
 PLACE_MODES = ("bounded", "independent")
 MOBILITY_KINDS = ("none", "migrant", "temporary", "seasonal")
 MOBILITY_FIELDS = ("site_relation", "residence_tenure", "origin_place")
-ANSWER_MODES = ("deliberate", "affective", "herd", "habit", "constrained", "perfunctory")
+ANSWER_MODES = ("deliberate", "affective", "herd", "habit", "constrained",
+                "perfunctory", "refusing")
 SEGMENT_MIN_N = 5
 
 KPI_TERMS = (
@@ -366,7 +368,7 @@ def gate_plan(raw_plan: Dict[str, Any], personas: List[Dict[str, str]],
     if not modes:
         warnings.append(issue("no_answer_modes", "warning", "answers.modes",
                               "没写回答方式，整批人都会认真算账。",
-                              "按 plan 示例给出六种占比，至少留 20–35% 给非理性。"))
+                              "按 plan 示例给出七种占比，至少留 20–35% 给非理性。"))
     total_modes = sum(modes.values())
     if total_modes and abs(total_modes - 1.0) > 0.05:
         warnings.append(issue("mode_share_mismatch", "warning", "answers.modes",
@@ -377,6 +379,12 @@ def gate_plan(raw_plan: Dict[str, Any], personas: List[Dict[str, str]],
     if modes.get("perfunctory", 0) > 0.25:
         warnings.append(issue("too_much_perfunctory", "warning", "answers.modes",
                               "敷衍超过四分之一，可用回答不够。", "降到 5–15%。"))
+    if modes.get("refusing", 0) > 0.20:
+        # 拒答是"这个人不提供数据"，不是"这个人数据难听"。占比过高时，
+        # 分母还是 30 人、可用回答可能只剩 20 条，却没人会去扣——和敷衍同一类风险。
+        warnings.append(issue("too_much_refusing", "warning", "answers.modes",
+                              f"拒答占比 {modes['refusing']:.0%}，有效样本会被它吃掉一块。",
+                              "降到 5–10%；拒答要留，但不能靠它当主流。"))
 
     # 5 人设与计划交叉核对
     seg_cov: List[Dict[str, Any]] = []
@@ -997,6 +1005,476 @@ def gate_anchors(obj: Any, forbid: Optional[List[str]] = None) -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# gate: interview — 提纲契约 + 主持人行为 lint
+#
+# 这一关只做机械判据：字符串命中、计数、枚举、前缀映射、哈希链。判"该不该
+# 追问""这句话共情不共情"不在这里——外部那套五项二元标准里有两项必须人读，
+# 脚本不假装能查（见 docs/ARCHITECTURE_PLAN.md §12.3 的「明确不做」）。
+# ---------------------------------------------------------------------------
+
+# 「X得对不对」是宾语从句（问怎么判断做得是否正确），不是求确认的诱导句。
+# 不加 (?<!得)，「你怎么判断装得对不对？」会被判成诱导——实测 1/1 误报，
+# 而这是中文里最正常的问法之一。真正该拦的是「这样挺好，对不对？」这种表态后求确认。
+LEADING_PATTERN = re.compile(r"(?:是不是|(?<!得)对不对|你也觉得|难道不).{0,12}(?:吗|吧|？)")
+PRAISE_TOKENS = ("很好", "太棒", "非常有意思", "说得对")
+# 只数问号，不数「什么/哪/怎么」这类疑问词：任何一个 wh-问句都必然带疑问词
+# 再加一个问号，按词表计数会把每一句正常提问都判成双管问题（实测 3/3 误报）。
+# 问号个数是唯一不会被问句语法污染的机械信号。
+QUESTION_MARKS = ("？", "?")
+SPEAKERS = ("interviewer", "respondent")
+KINDS = ("main", "probe")
+PROBE_SUFFIX = re.compile(r"-p(\d+)$")
+ECHO_MIN_CHARS = 12
+TRANSCRIPT_NAME = re.compile(r"^(?P<pid>.+?)__w(?P<wave>\d+)\.jsonl$")
+
+
+def _norm_text(text: str) -> str:
+    """去标点与空白，只留字词。引语溯源与回声道都用它对齐。"""
+    return re.sub(r"[\s\W_]+", "", str(text or ""), flags=re.UNICODE)
+
+
+def _sha_line(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _resolve_ask_id(ask_id: str, qids: List[str]) -> Tuple[Optional[str], Optional[int]]:
+    """把 ask_id 拆成 (qid, probe_level)。
+
+    先按完整 qid 精确匹配，再试 `-p<k>` 后缀。顺序不能反：`assign_qids` 会在
+    题号冲突时生成 `q1-2` 这种本身就带连字符的 qid，先剥后缀会把 `q1-2`
+    误读成「q1 的第 2 层追问」。
+    """
+    if ask_id in qids:
+        return ask_id, 0
+    match = PROBE_SUFFIX.search(ask_id)
+    if match:
+        base = ask_id[:match.start()]
+        if base in qids:
+            return base, int(match.group(1))
+    return None, None
+
+
+def _guide_map(guide: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """qid -> 它所属的 topic 块。同一 qid 出现在两个 topic 里由调用方判错。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    for topic in guide.get("topics") or []:
+        for qid in topic.get("main_qids") or []:
+            out.setdefault(str(qid), topic)
+    return out
+
+
+def _read_transcript(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """读一份 transcript，返回 (每行对象, 结构性问题)。
+
+    结构性问题（坏 JSON、prev 对不上、turn 不递增）在这里只记不计分，
+    由调用方决定级别——validate 判阻断，collect 只用作派生失败的原因。
+
+    哈希链有三种合法状态，不能混为一谈：
+    - **未封存**：所有行都没有 `prev`。主持人按任务卡本来就不写 `prev`
+      （LLM 算不出 sha256），封存是 `collect_interviews.py` 的事。此时链还
+      不存在，查不了篡改，只记一条 `transcript_unsealed` 警告——把它判成
+      阻断，等于规定"主持人必须手写哈希"，那条路必然走不通。
+    - **已封存**：所有行都带 `prev`，逐行核对；对不上就是有人改过。
+    - **封了一截又续写**：前缀自洽、尾部没有 `prev`。这是"访谈中途跑过一次
+      collect、主持人接着往下说"，与 collect 的续写口径保持一致：只警告
+      `transcript_unsealed_tail`，让下一次 collect 把尾部补进链。前缀对不上、
+      或"有 prev/无 prev"交替出现，才是有人插行删行，判阻断。
+    """
+    rows: List[Dict[str, Any]] = []
+    problems: List[Dict[str, str]] = []
+    prev_hash = ""
+    expected_turn = 1
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    parsed: List[Any] = []
+    for raw in lines:
+        try:
+            parsed.append(json.loads(raw))
+        except json.JSONDecodeError:
+            parsed.append(None)          # 坏 JSON 下面按行报，这里只占位
+    # 看键在不在，不看值：链首行的 prev 就是空串，按真值数会把它算成"没封存"。
+    unsealed_at = [idx for idx, row in enumerate(parsed)
+                   if not (isinstance(row, dict) and "prev" in row)]
+    chain_upto = len(lines) if not unsealed_at else unsealed_at[0]
+    if unsealed_at:
+        interleaved = any(isinstance(row, dict) and "prev" in row
+                          for row in parsed[chain_upto:])
+        if chain_upto == 0:
+            problems.append({
+                "code": "transcript_unsealed", "severity": "warning",
+                "where": f"{path.name}",
+                "message": "整份没有 prev：尚未封存，链还不存在，篡改查不出来",
+            })
+        elif interleaved:
+            problems.append({
+                "code": "chain_broken",
+                "where": f"{path.name}",
+                "message": f"第 {chain_upto + 1} 行没有 prev，后面又有：封存后被插入或删改过",
+            })
+        else:
+            problems.append({
+                "code": "transcript_unsealed_tail", "severity": "warning",
+                "where": f"{path.name}",
+                "message": f"尾部 {len(lines) - chain_upto} 行还没封存（封了一截又续写）："
+                           "跑 collect_interviews.py 会把它们接进链",
+            })
+    for lineno, raw in enumerate(lines, start=1):
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            problems.append({"code": "transcript_bad_json", "where": f"{path.name}:{lineno}",
+                             "message": f"第 {lineno} 行不是合法 JSON：{exc}"})
+            prev_hash = _sha_line(raw)
+            continue
+        if not isinstance(row, dict):
+            problems.append({"code": "transcript_bad_json", "where": f"{path.name}:{lineno}",
+                             "message": f"第 {lineno} 行不是对象"})
+            prev_hash = _sha_line(raw)
+            continue
+        declared = str(row.get("prev") or "")
+        if lineno <= chain_upto and declared != prev_hash:
+            problems.append({"code": "chain_broken", "where": f"{path.name}:{lineno}",
+                             "message": f"prev 与实际上一行哈希不符（声明 {declared[:12] or '空'}"
+                                        f"，实际 {prev_hash[:12] or '空'}）"})
+        turn = row.get("turn")
+        if turn != expected_turn:
+            problems.append({"code": "turn_not_monotonic", "where": f"{path.name}:{lineno}",
+                             "message": f"turn 应为 {expected_turn}，实际 {turn!r}"})
+        expected_turn = (turn if isinstance(turn, int) else expected_turn) + 1
+        rows.append(row)
+        prev_hash = _sha_line(raw)
+    return rows, problems
+
+
+def gate_interview(guide_raw: Any, questions_raw: Any, transcripts_dir: Optional[str],
+                   questions_path: Optional[str] = None,
+                   personas_path: Optional[str] = None,
+                   min_answer_chars: int = 350) -> Dict[str, Any]:
+    errors: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = []
+
+    if not isinstance(guide_raw, dict):
+        errors.append(issue("guide_not_object", "error", "guide", "提纲不是 JSON 对象",
+                            "按 templates/guide.json 写。"))
+        return pack(errors, warnings, "interview")
+
+    topics = guide_raw.get("topics")
+    if not isinstance(topics, list) or not topics:
+        errors.append(issue("guide_no_topics", "error", "guide.topics",
+                            "提纲没有 topics", "至少一个 topic，否则没有可覆盖的问题。"))
+        return pack(errors, warnings, "interview")
+
+    question_items = (normalize_questions(questions_raw) or {}).get("questions") or []
+    qids: List[str] = []
+    for idx, item in enumerate(question_items, start=1):
+        qid = str(item.get("qid") or f"q{idx}") if isinstance(item, dict) else f"q{idx}"
+        qids.append(qid)
+
+    # --- 提纲结构 ---------------------------------------------------------
+    seen_topic_ids: set = set()
+    qid_owner: Dict[str, str] = {}
+    for topic in topics:
+        if not isinstance(topic, dict):
+            errors.append(issue("guide_topic_not_object", "error", "guide.topics",
+                                "topics 里混了非对象", "每个 topic 必须是对象。"))
+            continue
+        tid = str(topic.get("topic_id") or "")
+        where = f"guide/{tid or '?'}"
+        if not tid:
+            errors.append(issue("guide_topic_no_id", "error", where, "topic 没有 topic_id",
+                                "给每个 topic 一个稳定 id（T1、T2…）。"))
+        elif tid in seen_topic_ids:
+            errors.append(issue("guide_topic_dup", "error", where, f"topic_id {tid} 重复",
+                                "topic_id 必须唯一，否则 coverage 会互相覆盖。"))
+        seen_topic_ids.add(tid)
+
+        main_qids = topic.get("main_qids")
+        if not isinstance(main_qids, list) or not main_qids:
+            errors.append(issue("guide_topic_no_question", "error", where,
+                                "topic 没有 main_qids", "每个 topic 至少挂一个问题。"))
+        else:
+            for qid in main_qids:
+                qid = str(qid)
+                if qid in qid_owner:
+                    errors.append(issue(
+                        "guide_qid_dup", "error", where,
+                        f"问题 {qid} 同时挂在 topic {qid_owner[qid]} 与 {tid}",
+                        "一个主问只能属于一个 topic，否则覆盖与跑题都判不准。"))
+                else:
+                    qid_owner[qid] = tid
+                if qids and qid not in qids:
+                    errors.append(issue(
+                        "guide_qid_unknown", "error", where,
+                        f"main_qids 里的 {qid} 不在 questions.json",
+                        "提纲只能引用已存在的问题；改写题面就改 questions.json。"))
+            if len({str(q) for q in main_qids}) != len(main_qids):
+                errors.append(issue("guide_qid_dup", "error", where,
+                                    "同一个 topic 内 main_qids 有重复",
+                                    "删掉重复项。"))
+
+        depth = topic.get("probe_depth_max", 0)
+        if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+            errors.append(issue("guide_depth_invalid", "error", where,
+                                f"probe_depth_max 不是非负整数：{depth!r}",
+                                "写 0（不追问）或正整数，决定每题的追问层数上限。"))
+
+        off = topic.get("off_limits") or []
+        if not isinstance(off, list) or any(not isinstance(x, str) for x in off):
+            errors.append(issue("guide_off_limits_invalid", "error", where,
+                                "off_limits 不是字符串数组",
+                                "写 [] 或一串词；脚本只做词表命中，不做同义扩展。"))
+
+    if qids:
+        uncovered = [qid for qid in qids if qid not in qid_owner]
+        if uncovered:
+            errors.append(issue(
+                "guide_qid_uncovered", "error", "guide",
+                f"{len(uncovered)} 个问题没有挂进任何 topic：{'、'.join(uncovered[:6])}",
+                "漏挂问题会让 coverage 显示 unasked，等于这题白问。"))
+
+    global_off = guide_raw.get("global_off_limits") or []
+    if not isinstance(global_off, list) or any(not isinstance(x, str) for x in global_off):
+        errors.append(issue("guide_off_limits_invalid", "error", "guide.global_off_limits",
+                            "global_off_limits 不是字符串数组", "写 [] 或一串词。"))
+
+    # 题面动了、提纲没跟着动的典型症状：哈希对不上。
+    declared = str(guide_raw.get("questions_sha256") or "").strip()
+    if declared and questions_path:
+        actual = f"sha256:{sha256_of(Path(questions_path))}"
+        if declared.replace("sha256:", "") != actual.replace("sha256:", ""):
+            errors.append(issue(
+                "guide_questions_hash", "error", "guide.questions_sha256",
+                f"提纲记的题面哈希与实际不符（声明 {declared[:20]}…，实际 {actual[:20]}…）",
+                "改了 questions.json 就要重算 guide.json 的 questions_sha256。"))
+    elif not declared and questions_path:
+        warnings.append(issue("guide_questions_hash_missing", "warning", "guide.questions_sha256",
+                              "提纲没写题面哈希，题面换了也看不出来",
+                              "填 questions.json 的 sha256。"))
+
+    topic_by_id = {str(t.get("topic_id") or ""): t for t in topics if isinstance(t, dict)}
+    guide_qid_topic = _guide_map({"topics": topics})
+
+    # --- transcript -------------------------------------------------------
+    coverage_topics: Dict[str, Any] = {}
+    for tid, topic in topic_by_id.items():
+        coverage_topics[tid] = {"asked": False, "main_turns": 0, "probe_level_reached": 0,
+                                "respondent_chars": 0, "refused": False, "turns": 0}
+
+    chain_files: Dict[str, str] = {}
+    n_turns = n_probes = n_asks = 0
+    transcripts: List[Path] = []
+    if transcripts_dir:
+        root = Path(transcripts_dir)
+        if not root.is_dir():
+            errors.append(issue("transcript_dir_missing", "error", str(root),
+                                "transcripts 目录不存在", "对话模式必须落盘 transcripts/<pid>__w<n>.jsonl。"))
+        else:
+            transcripts = sorted(root.glob("*.jsonl"))
+            if not transcripts:
+                errors.append(issue("transcript_missing", "error", str(root),
+                                    "目录里没有 .jsonl", "每场访谈一个文件：<pid>__w<n>.jsonl。"))
+
+    seen_pids: set = set()
+    for path in transcripts:
+        match = TRANSCRIPT_NAME.match(path.name)
+        if not match:
+            warnings.append(issue("transcript_name", "warning", path.name,
+                                  "文件名不是 <pid>__w<n>.jsonl",
+                                  "命名不规范会被当成未知人设，波次也记不住。"))
+        pid = match.group("pid") if match else path.stem
+        file_wave = int(match.group("wave")) if match else None
+        seen_pids.add(pid)
+
+        rows, structural = _read_transcript(path)
+        for p in structural:
+            bucket = warnings if p.get("severity") == "warning" else errors
+            bucket.append(issue(
+                p["code"], p.get("severity") or "error", p["where"], p["message"],
+                "还没封存就跑 collect_interviews.py 封存；封存后 transcript 是只追加"
+                "的事实记录：不要手改、不要删行、不要重排。"))
+
+        prev_respondent: Optional[Dict[str, Any]] = None
+        # 一次问与它对应的答共用同一个 ask_id，同一处违规会在两行上各命中一次。
+        # 按 (code, ask_id) 去重：一个人只有一题超层，不该报成两条。
+        seen_ask_issue: set = set()
+
+        def ask_issue(code: str, where: str, ask_id: str,
+                      message: str, fix: str) -> None:
+            key = (code, ask_id)
+            if key in seen_ask_issue:
+                return
+            seen_ask_issue.add(key)
+            errors.append(issue(code, "error", where, message, fix))
+
+        for row in rows:
+            where = f"{path.name}:turn{row.get('turn')}"
+            speaker = str(row.get("speaker") or "")
+            kind = str(row.get("kind") or "")
+            if speaker not in SPEAKERS:
+                errors.append(issue("speaker_invalid", "error", where,
+                                    f"speaker={speaker!r}", "只允许 interviewer / respondent。"))
+            if kind not in KINDS:
+                errors.append(issue("kind_invalid", "error", where,
+                                    f"kind={kind!r}", "只允许 main / probe。"))
+            wave = row.get("wave")
+            if file_wave is not None and wave != file_wave:
+                errors.append(issue("wave_mismatch", "error", where,
+                                    f"行内 wave={wave!r} 与文件名的 {file_wave} 不一致",
+                                    "一场访谈一个波次，混波会让前后测数据互相覆盖。"))
+
+            ask_id = str(row.get("ask_id") or "")
+            qid, level = _resolve_ask_id(ask_id, qids or list(guide_qid_topic))
+            if qid is None:
+                ask_issue("guide_drift", where, ask_id,
+                          f"ask_id {ask_id!r} 映射不到任何问题",
+                          "ask_id 只能是 <qid> 或 <qid>-p<k>；跑题追问不许进 transcript。")
+                continue
+            declared_level = row.get("probe_level")
+            if declared_level != level:
+                ask_issue("probe_level_mismatch", where, ask_id,
+                          f"probe_level={declared_level!r} 与 ask_id 推出 {level} 不一致",
+                          "层数由 ask_id 的后缀决定，不许另外声明。")
+            if kind == "main" and level != 0:
+                ask_issue("probe_level_mismatch", where, ask_id,
+                          "kind=main 却带追问层数", "主问的 ask_id 就是 qid 本身。")
+            if kind == "probe" and level == 0:
+                ask_issue("probe_level_mismatch", where, ask_id,
+                          "kind=probe 却没有 -p<k> 后缀", "追问必须是 <qid>-p<k>。")
+
+            topic = guide_qid_topic.get(qid)
+            if topic is None:
+                ask_issue("guide_drift", where, ask_id,
+                          f"问题 {qid} 不属于任何 topic", "提纲里没有这个问题。")
+                continue
+            tid = str(topic.get("topic_id") or "")
+            declared_topic = row.get("topic_id")
+            if declared_topic and str(declared_topic) != tid:
+                ask_issue("topic_mismatch", where, ask_id,
+                          f"行内 topic_id={declared_topic!r}，按提纲应为 {tid}",
+                          "topic_id 由 qid 反查提纲得到，不要自填。")
+            depth_max = topic.get("probe_depth_max", 0)
+            if isinstance(depth_max, int) and level > depth_max:
+                ask_issue("probe_overrun", where, ask_id,
+                          f"第 {level} 层追问超过该 topic 的 probe_depth_max={depth_max}",
+                          "追问层数上限写在提纲里，超了就停。")
+
+            bucket = coverage_topics.get(tid)
+            text = str(row.get("text") or "")
+            if bucket is not None:
+                bucket["turns"] += 1
+                if speaker == "respondent":
+                    bucket["asked"] = True
+                    if row.get("refused") is True:
+                        bucket["refused"] = True
+                    else:
+                        bucket["respondent_chars"] += len(_norm_text(text))
+                    bucket["probe_level_reached"] = max(bucket["probe_level_reached"], level)
+                else:
+                    if kind == "main":
+                        bucket["main_turns"] += 1
+
+            if speaker == "respondent":
+                prev_respondent = row
+                n_turns += 1
+                n_probes += 0 if kind == "main" else 1
+            else:
+                # n_turns 数行（与 coverage.totals.turns 同义），n_asks 数问答轮数
+                # （与 --max-turns 预算同义）。差一倍，必须两个都报。
+                n_asks += 1
+                n_turns += 1
+                probe_text = _norm_text(text)
+                if LEADING_PATTERN.search(text):
+                    errors.append(issue("leading_question", "error", where,
+                                        f"诱导性提问：{text[:40]}",
+                                        "改成开放式问法，不要先给出倾向。"))
+                marks = sum(text.count(m) for m in QUESTION_MARKS)
+                if marks >= 2:
+                    warnings.append(issue("double_barreled", "warning", where,
+                                          f"同一句里出现 {marks} 个问号，可能一次问了两件事",
+                                          "拆成两句；这是计数，不是判断。"))
+                hit = [t for t in PRAISE_TOKENS if t in text]
+                if hit:
+                    warnings.append(issue("praise_token", "warning", where,
+                                          f"主持人用了评价词「{'、'.join(hit)}」",
+                                          "赞美会抬高认同，改成中性复述。"))
+                if prev_respondent is not None:
+                    prior = _norm_text(prev_respondent.get("text"))
+                    if len(prior) >= ECHO_MIN_CHARS and \
+                            any(prior[i:i + ECHO_MIN_CHARS] in probe_text
+                                for i in range(len(prior) - ECHO_MIN_CHARS + 1)):
+                        warnings.append(issue("echo_back", "warning", where,
+                                              f"复述了受访者上一轮 ≥{ECHO_MIN_CHARS} 字原文",
+                                              "回声道会抬高认同，换成自己的话转述。"))
+                limits = [str(w) for w in (topic.get("off_limits") or [])] + \
+                         [str(w) for w in global_off]
+                hit_off = [w for w in limits if w and w in text]
+                if hit_off:
+                    errors.append(issue("off_limit_probe", "error", where,
+                                        f"问到禁区词「{'、'.join(hit_off)}」",
+                                        "禁区写在提纲里，命中即阻断。"))
+
+        # 长回答却不追问：只报事实，不判对错（也许这个人确实没得深挖）。
+        for idx, row in enumerate(rows):
+            if row.get("speaker") != "respondent" or row.get("refused") is True:
+                continue
+            if row.get("probe_level") not in (0, None):
+                continue
+            length = len(_norm_text(row.get("text")))
+            if length < 2 * min_answer_chars:
+                continue
+            nxt = next((r for r in rows[idx + 1:] if r.get("speaker") == "interviewer"), None)
+            # 后面没有主持人了 = 访谈到这里结束，不是"换题"。只有真的换了题才算漏追问。
+            if nxt is not None and str(nxt.get("qid") or "") != str(row.get("qid") or ""):
+                warnings.append(issue(
+                    "probe_skipped_on_long_answer", "warning",
+                    f"{path.name}:turn{row.get('turn')}",
+                    f"回答 {length} 字（≥2×{min_answer_chars}）却没有一层追问就换题",
+                    "要么补追问，要么在 coverage 里说明为什么不必追。"))
+
+        chain_files[path.stem] = f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+
+    if personas_path and transcripts_dir:
+        known = {str(row.get("id") or "") for row in read_personas(personas_path)} - {""}
+        if known:
+            missing = sorted(known - seen_pids)
+            if missing:
+                errors.append(issue("transcript_missing_persona", "error",
+                                    str(transcripts_dir),
+                                    f"{len(missing)} 个人设没有 transcript：{'、'.join(missing[:6])}",
+                                    "对话模式下每个人设都必须有一场访谈。"))
+        extra = sorted(seen_pids - known)
+        if extra:
+            warnings.append(issue("transcript_unknown_persona", "warning", str(transcripts_dir),
+                                  f"transcript 里的人设不在 personas.csv：{'、'.join(extra[:6])}",
+                                  "典型是换了人设集却没清旧文件。"))
+
+    reached = [t for t in coverage_topics.values() if t["asked"] and not t["refused"]]
+    summary = {
+        "n_topics": len(coverage_topics),
+        "n_turns": n_turns,
+        "n_asks": n_asks,
+        "n_probes": n_probes,
+        "n_transcripts": len(transcripts),
+        "topics_asked": sum(1 for t in coverage_topics.values() if t["asked"]),
+        # 这里量的是"问到没被拒"，不是"答够了"。coverage.json 里的 topics_covered
+        # 是四态口径（含 thin），两个同名指标在 12 人归档上会一个报 6、一个报 0，
+        # 看起来像脚本打架，其实是在量两件事。名字必须分开。
+        "topics_reached": len(reached),
+        "topics_refused": sum(1 for t in coverage_topics.values() if t["refused"]),
+        "topics_unasked": [tid for tid, t in coverage_topics.items() if not t["asked"]],
+        "by_topic": coverage_topics,
+        "chain_files": chain_files,
+        "note": "asked/refused 由 respondent turn 与 refused 标记机械推出；"
+                "该不该追问、答得好不好仍归 Agent 抽检。",
+    }
+    if summary["topics_unasked"]:
+        warnings.append(issue("topic_unasked", "warning", "coverage",
+                              f"{len(summary['topics_unasked'])} 个 topic 没有任何回答："
+                              + "、".join(summary["topics_unasked"][:6]),
+                              "提纲里有就要问到，或明确记为 unasked 并在报告里交代。"))
+    return pack(errors, warnings, "interview", summary)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1071,6 +1549,16 @@ def main() -> int:
     a.add_argument("--report")
     a.add_argument("--strict", action="store_true")
 
+    a = sub.add_parser("interview", help="dialogue guide contract + interviewer behaviour lint")
+    a.add_argument("--guide", required=True, help="01_brief/guide.json")
+    a.add_argument("--questions", help="01_brief/questions.json (qid source + hash target)")
+    a.add_argument("--transcripts", help="04_interviews/transcripts directory")
+    a.add_argument("--personas", help="02_personas/personas.csv: everyone must have one interview")
+    a.add_argument("--min-answer-chars", type=int, default=350,
+                   help="Threshold for the probe_skipped_on_long_answer hint (2x this)")
+    a.add_argument("--report")
+    a.add_argument("--strict", action="store_true")
+
     args = ap.parse_args()
     if args.gate == "plan":
         questions = normalize_questions(read_json(args.questions)) if args.questions else None
@@ -1085,6 +1573,15 @@ def main() -> int:
     elif args.gate == "anchors":
         forbid = None if not args.forbid else [t.strip() for t in args.forbid.split(",") if t.strip()]
         report = gate_anchors(read_json(args.file), forbid)
+    elif args.gate == "interview":
+        report = gate_interview(
+            read_json(args.guide),
+            read_json(args.questions) if args.questions else None,
+            args.transcripts,
+            questions_path=args.questions,
+            personas_path=args.personas,
+            min_answer_chars=args.min_answer_chars,
+        )
     else:
         report = gate_compare([read_json(p) for p in args.scores], args.personas, args.questions)
     return emit(report, getattr(args, "report", None), args.strict)

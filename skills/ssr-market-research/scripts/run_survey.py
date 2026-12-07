@@ -38,11 +38,19 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-ANSWER_MODES = ("deliberate", "affective", "herd", "habit", "constrained", "perfunctory")
+ANSWER_MODES = ("deliberate", "affective", "herd", "habit", "constrained",
+                "perfunctory", "refusing")
 DEFAULT_MODE_SHARES = {
-    "deliberate": 0.60, "affective": 0.12, "herd": 0.10,
-    "habit": 0.08, "constrained": 0.05, "perfunctory": 0.05,
+    "deliberate": 0.55, "affective": 0.12, "herd": 0.10,
+    "habit": 0.08, "constrained": 0.05, "perfunctory": 0.04, "refusing": 0.06,
 }
+# 拒答不是"这个人没数据"，但也不能让他把所有话题都推掉——8% 的人拒完全部等于零数据。
+# 数字给**主持人**和**审计**用（任务卡里写死，collect 数出来）；**不写进受访者的提示**：
+# 实测把"最多推掉 2 个"写给受访者，它每一轮都会附一句「本场拒答计数：1/2」，
+# 回答变成了对自己配合度的汇报（见 docs/ARCHITECTURE_PLAN.md §12.9f）。
+# 所以受访者那句只说"个别话题"，不给他可数的配额。
+# 两处常量必须一致，tests/test_pipeline.py 有断言。
+REFUSAL_CAP = 2
 # One line each: a nudge, never a script. The persona may override by situation.
 MODE_HINTS = {
     "deliberate": "把账算清楚再说：现状花多少、拿什么比、上限在哪。",
@@ -51,11 +59,44 @@ MODE_HINTS = {
     "habit": "懒得改，沿用现在的办法，除非被迫才重新考虑。",
     "constrained": "其实没多少选择：预算、条件、时间卡着，谈不上喜欢不喜欢。",
     "perfunctory": "懒得细想，简短应付两句就行，别写成长篇分析。",
+    "refusing": "有些话题你不愿意碰（收入明细、家里矛盾、被坑的经历）。碰到就直说"
+                "「这个我不想细说，换个话题」，别勉强编两句凑数——但只有个别话题会这样，"
+                "大部分照常答。",
 }
 MODE_LABELS = {
     "deliberate": "认真算账", "affective": "凭感觉", "herd": "跟风",
     "habit": "习惯", "constrained": "受限", "perfunctory": "敷衍",
+    "refusing": "拒答",
 }
+
+
+def check_mode_tables() -> None:
+    """三张表必须覆盖同一组模式，且份额合计为 1。
+
+    缺一项的后果是**静默的**：`shares.get(m, 0)` 拿到 0，`alloc[m]` 永远是 0，
+    于是那个模式一次也分不到人——不报错、不告警，只是那一层的负面能力永远是空的。
+    宁可在 import 时就炸，也不要等到跑完 12 个人才发现"拒答态一个都没有"。
+    """
+    modes = set(ANSWER_MODES)
+    missing = {
+        "DEFAULT_MODE_SHARES": modes - set(DEFAULT_MODE_SHARES),
+        "MODE_HINTS": modes - set(MODE_HINTS),
+        "MODE_LABELS": modes - set(MODE_LABELS),
+    }
+    extra = {
+        "DEFAULT_MODE_SHARES": set(DEFAULT_MODE_SHARES) - modes,
+        "MODE_HINTS": set(MODE_HINTS) - modes,
+        "MODE_LABELS": set(MODE_LABELS) - modes,
+    }
+    for name, diff in {**missing, **extra}.items():
+        if diff:
+            raise ValueError(f"{name} 与 ANSWER_MODES 不一致：{sorted(diff)}")
+    total = sum(DEFAULT_MODE_SHARES.values())
+    if abs(total - 1.0) > 1e-9:
+        raise ValueError(f"DEFAULT_MODE_SHARES 合计 {total!r}，必须是 1.0")
+
+
+check_mode_tables()
 
 SYSTEM_PROMPT = (
     "你是一位合成受访者模拟器，不是真人。请基于给定人设、本次研究材料和仅提供给你本人的背景资料作答。"
@@ -289,25 +330,83 @@ def build_research_block(item: Optional[Dict[str, Any]], max_snippets: int) -> s
     return "\n".join(lines)
 
 
-def assign_answer_modes(pids: List[str], shares: Dict[str, float]) -> Dict[str, str]:
+def validate_shares(shares: Dict[str, float]) -> Dict[str, float]:
+    """份额表必须是"已知模式 + 0–1 之间"。
+
+    写错键（`refuse` 而不是 `refusing`）在 `shares.get(m, 0)` 下是**静默**的：
+    那个模式分到 0 人，多出来的份额按比例摊给其余人，跑起来一切正常，
+    只是 plan 里写的东西一件都没生效。负值更糟——`sum(v > 0)` 会把它直接漏掉，
+    实测 `{"deliberate":0.5,"refusing":-0.5}` 出来是"全员认真算账"。
+    宁可在这里炸，也不要等人去数分配结果。
+    """
+    unknown = sorted(set(shares) - set(ANSWER_MODES))
+    if unknown:
+        raise SystemExit(
+            f"answers.modes 有未知模式 {unknown}；合法值：{list(ANSWER_MODES)}")
+    bad = {m: v for m, v in shares.items()
+           if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or v > 1}
+    if bad:
+        raise SystemExit(f"answers.modes 每个份额必须在 0–1 之间：{bad}")
+    return {m: float(v) for m, v in shares.items()}
+
+
+def assign_answer_modes(pids: List[str], shares: Dict[str, float],
+                        allow_refusing: bool = True) -> Dict[str, str]:
     """Largest-remainder allocation, stable by persona id. No RNG, no --seed.
 
-    With 8 personas and the default shares this yields 4 deliberate / 1 each
-    of the other five (subject to rounding). Re-running with the same CSV gives
-    the same assignment, so a wave is reproducible from the file alone.
+    七种模式不可能在 6 个人里各占 1，所以有一层保底（方案 §12.4）：
+
+    - `n ≥ 模式数`：每种至少 1 人；
+    - `4 ≤ n < 模式数`：**至少保 `refusing` 与 `perfunctory` 各 1 人**，其余按最大余数补；
+    - `n < 4`：不保底，按份额分——人数还没模式多，硬保底会把整批变成"每种一个"。
+
+    保底从**分得最多的那个模式**借人，所以同一份 `personas.csv` 两次分配的每一个
+    pid 都一样。借的时候两条底线：保底项自己只在 >1 时才被借；非保底项**优先牺牲
+    份额最小的那个**——按枚举顺序借的话，n=4 时第二次保底会把 `deliberate`
+    （份额 0.55，整批唯一"认真算账"的基线）抢成 0，留下一批全员凭感觉的人。
+
+    `allow_refusing=False`（问卷模式）：那套流程没有 `refused` 通道，拒答句会被
+    当成普通短答写进 `response`，再被评分当成真实态度。所以拒答份额并回
+    `deliberate`，也不给 `refusing` 派保底——**分到了人却记不了账，比不分更糟**。
     """
+    shares = validate_shares(shares)
+    if not allow_refusing and shares.get("refusing"):
+        shares = dict(shares)
+        shares["deliberate"] = shares.get("deliberate", 0.0) + shares.pop("refusing")
+    pool = [m for m in ANSWER_MODES if allow_refusing or m != "refusing"]
+
     total = sum(v for v in shares.values() if v > 0)
     if not total:
         return {pid: "deliberate" for pid in pids}
-    norm = {m: (float(shares.get(m, 0)) / total) for m in ANSWER_MODES}
-    raw = {m: len(pids) * norm[m] for m in ANSWER_MODES}
-    alloc = {m: int(raw[m]) for m in ANSWER_MODES}
+    norm = {m: (shares.get(m, 0) / total) for m in pool}
+    raw = {m: len(pids) * norm[m] for m in pool}
+    alloc = {m: int(raw[m]) for m in pool}
     leftover = len(pids) - sum(alloc.values())
-    order = sorted(ANSWER_MODES, key=lambda m: (-(raw[m] - alloc[m]), m))
+    order = sorted(pool, key=lambda m: (-(raw[m] - alloc[m]), m))
     for m in order[:leftover]:
         alloc[m] += 1
+
+    if len(pids) >= len(pool):
+        floors = list(pool)
+    elif len(pids) >= 4:
+        floors = [m for m in ("refusing", "perfunctory") if m in pool]
+    else:
+        floors = []
+    for mode in floors:
+        if alloc[mode]:
+            continue
+        # 借人：分得多的先借；平手时牺牲份额最小的（别把基线抽空）；
+        # 自己是保底项的，只在 >1 时才算候选。
+        donors = [x for x in pool
+                  if x != mode and (alloc[x] > 1 or (alloc[x] == 1 and x not in floors))]
+        if not donors:
+            continue
+        donor = max(donors, key=lambda x: (alloc[x], -norm[x], -pool.index(x)))
+        alloc[donor] -= 1
+        alloc[mode] += 1
+
     slots: List[str] = []
-    for m in ANSWER_MODES:
+    for m in pool:
         slots.extend([m] * alloc[m])
     ranked = sorted(pids, key=lambda p: hashlib.sha256(p.encode("utf-8")).hexdigest())
     return dict(zip(ranked, slots))
@@ -465,6 +564,215 @@ def render_task_md(
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# 对话模式（--dialogue）：主持人任务卡
+#
+# 问卷模式是「一人一份任务文件、一次答完」。对话模式把一次访谈变成逐 turn 的
+# 主持过程：主持人每次只问一句，受访者只看见那一句。脚本在这里只渲染契约
+# （提纲、预算、每行字段），问什么、追不追仍归 Agent。
+# ---------------------------------------------------------------------------
+
+DIALOGUE_DEFAULT_MAX_PROBES = 10
+
+# 受访者只该看到人设、材料和他这一轮被问到的那一句。提纲、后面的题、别的
+# 受访者都不给——看见了就不是访谈，是背台词。
+DIALOGUE_RESPONDENT_TEMPLATE = """【人设】
+{persona_block}
+{research_block}
+【研究材料】
+{concept}
+{price_block}
+{criteria_block}
+{style_block}
+【这一轮怎么答】
+只回答主持人刚发过来的那一句。不要再答别的问题，不要一次说好几件事，不要输出数字评分。
+可以犹豫、可以说不知道、可以说"这个我不想细说"。"""
+
+DIALOGUE_TASK_TEMPLATE = """# 单场访谈主持任务：{pid} · 第 {wave} 波
+
+> 提纲指纹 `{guide_sha}`。这张卡是按这份提纲生成的；提纲改过，卡就不再作数
+> （账本按**新**提纲核算，卡里问的还是旧的，两边对不上）。要换提纲就换 tasks-dir。
+
+你现在是这场访谈的**主持人**。你只负责这一个人（{pid}），看不到其他受访者的任何内容，
+也不许把这场的内容带到下一场去。受访者是一个独立子代理：他只看得到【人设】【材料】
+和你**当轮发过去的那一句话**，不知道提纲，也不知道后面还要问什么。
+
+## 一、提纲（你唯一的问题来源）
+
+{topics_block}
+
+{limits_block}
+## 二、一轮怎么做（一次只问一句）
+
+1. 从提纲里挑一个还没问过的主问，把问题发给受访者（可以口语化，**不许改意图、不许加提示**）。
+2. 他答完，决定要不要追问：同一个 `qid` 下追问层数不超过 {depth_note}，第 k 层的 `ask_id` 写 `<qid>-p<k>`。
+   追问方向用提纲里给的 `probe_targets`，不要临时开新话题。
+3. 把这一轮写进 transcript：主持人一行 + 受访者原话一行。**受访者的话一字不改、不润色、不缩写。**
+4. 追问结束（或判断不必追问）再换下一个主问。全部主问问完就收尾。
+
+## 三、transcript 格式（追加写，一行一个 turn）
+
+路径 `{transcript_rel}`，每行一个 JSON 对象：
+
+```json
+{{"turn":1,"wave":{wave},"speaker":"interviewer","kind":"main","ask_id":"q1","qid":"q1","topic_id":"T1","probe_level":0,"text":"..."}}
+{{"turn":2,"wave":{wave},"speaker":"respondent","kind":"main","ask_id":"q1","qid":"q1","topic_id":"T1","probe_level":0,"text":"..."}}
+```
+
+- `speaker` 只能是 `interviewer` / `respondent`；`kind` 只能是 `main`（主问）/ `probe`（追问）。
+- `ask_id`：主问就是 `qid` 本身；第 k 层追问是 `<qid>-p<k>`。`probe_level` 与它必须一致。
+- `topic_id` 按提纲填。脚本会用 `qid` 反查提纲核对，写错即阻断。
+- 他明确拒答（"这个我不想细说""换个话题"）时：`respondent` 那行加 `"refused": true`，
+  并且**不要换个说法再问一遍**——那是在把他的拒答洗掉。{refusal_note}
+- **不要写 `prev` 字段。** 哈希链由 `collect_interviews.py` 封存：LLM 算不出 sha256，
+  手写的 `prev` 必然对不上，链一断整份档案就废了。
+
+## 四、硬性规则（机器会拦，拦到就得重来）
+
+- **追问要发给同一个人设的同一个会话**（续接上一轮的受访者，不要每轮新建一个）。
+  新会话的受访者不记得自己刚说过什么，那层"追问"只是另一个人重新编一个答案——
+  脚本查不出区别（两句话在 transcript 里照样前后相邻），但它决定这批数据真不真。
+- 一句话里出现两个问号 = 一次问了两件事 → 拆成两轮。
+- 不许诱导："你是不是也觉得…""难道不…""你也觉得…吧"。
+- 不许赞美："很好""太棒""非常有意思""说得对"。
+- 不许复述他上一轮 ≥12 字的原文再问（回声道会抬高认同）。
+- 不许问提纲里标的禁区词。
+- 单题追问层数不许超过该 topic 的 `probe_depth_max`。
+
+## 五、预算
+
+- 主问 {n_main} 条，分属 {n_topics} 个 topic。
+- 每题追问上限：{depth_note}（`--max-probes` = {max_probes}，两者取小）。
+- 整场上限 **{max_turns} 轮问答**（= 主问数 + 各 topic 追问层数之和{override_note}）。
+  一轮问答 = 你一句 + 他一句，在 transcript 里是 **2 行**；整场最多 **{max_rows} 行**。
+  到了上限就停在当前 topic 结束处，并在对话里说明停在哪。
+- 每轮回答不少于 {min_chars} 字{floor_note}。
+
+## 六、收尾
+
+- **不要自己写 responses.json。** `collect_interviews.py` 会从 transcript 派生
+  `response` 与逐题 `qa`，并生成 `coverage.json`（覆盖与拒答账本）。
+- 写完 transcript，在对话里只回一句：「{pid} 访谈完成，N turn」。
+
+---
+
+## 附：受访者这一轮的人设与材料（发消息时把这段给他，再加你要问的那一句）
+
+{respondent_context}
+"""
+
+
+def guide_topics(guide: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [t for t in (guide.get("topics") or []) if isinstance(t, dict)]
+
+
+def dialogue_budget(guide: Dict[str, Any], max_probes: int,
+                    max_turns: Optional[int] = None) -> Dict[str, Any]:
+    """整场预算：主问数 + 各 topic 追问层数之和。
+
+    两处上限取小：`min(topic.probe_depth_max, --max-probes)`。单题上限（--max-probes）
+    和逐 topic 上限不是两套各算各的，否则预算算出来的 turn 数比实际能用的大。
+    """
+    topics = guide_topics(guide)
+    depths = {}
+    n_main = 0
+    for topic in topics:
+        tid = str(topic.get("topic_id") or "?")
+        depth = topic.get("probe_depth_max", 0)
+        depth = depth if isinstance(depth, int) and depth >= 0 else 0
+        depths[tid] = min(depth, max_probes)
+        n_main += len(topic.get("main_qids") or [])
+    default_turns = n_main + sum(depths.values())
+    return {
+        "n_topics": len(topics),
+        "n_main": n_main,
+        "effective_depth": depths,
+        "max_probes": max_probes,
+        "max_turns": max_turns if max_turns else default_turns,
+        "max_turns_default": default_turns,
+        "max_turns_overridden": bool(max_turns and max_turns != default_turns),
+    }
+
+
+def render_topics_block(guide: Dict[str, Any], questions: List[Any],
+                        depth_by_topic: Dict[str, int]) -> str:
+    """把提纲摊成人能读的清单；问题正文从 questions.json 取，保证与题面一致。"""
+    text_by_qid: Dict[str, str] = {}
+    for idx, item in enumerate(questions, start=1):
+        if isinstance(item, dict):
+            text_by_qid[str(item.get("qid") or f"q{idx}")] = str(item.get("text") or "").strip()
+        else:
+            text_by_qid[f"q{idx}"] = str(item or "").strip()
+    blocks: List[str] = []
+    for topic in guide_topics(guide):
+        tid = str(topic.get("topic_id") or "?")
+        label = str(topic.get("label") or "").strip()
+        depth = depth_by_topic.get(tid, 0)
+        lines = [f"### {tid}　{label}（最多 {depth} 层追问）".rstrip()]
+        for qid in topic.get("main_qids") or []:
+            qid = str(qid)
+            lines.append(f"- `{qid}` [主问] {text_by_qid.get(qid, '（题面缺失）')}")
+        targets = [str(t).strip() for t in (topic.get("probe_targets") or []) if str(t).strip()]
+        if targets:
+            lines.append("  追问方向：" + " / ".join(targets))
+        off = [str(w).strip() for w in (topic.get("off_limits") or []) if str(w).strip()]
+        if off:
+            lines.append("  这个 topic 的禁区：" + "、".join(off))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) if blocks else "（提纲为空：先写 01_brief/guide.json）"
+
+
+def render_limits_block(guide: Dict[str, Any]) -> str:
+    global_off = [str(w).strip() for w in (guide.get("global_off_limits") or []) if str(w).strip()]
+    if not global_off:
+        return ""
+    return "全局禁区（任何 topic 都不许问）：" + "、".join(global_off) + "\n\n"
+
+
+def render_dialogue_task_md(pid: str, wave: int, guide: Dict[str, Any],
+                            questions: List[Any], respondent_context: str,
+                            transcript_rel: str, budget: Dict[str, Any],
+                            min_chars: int, mode: str = "",
+                            guide_sha: str = "") -> str:
+    depths = budget["effective_depth"]
+    depth_values = [d for d in depths.values() if d]
+    if not depth_values:
+        depth_note = "0 层"
+    elif len(set(depth_values)) == 1:
+        depth_note = f"{depth_values[0]} 层"
+    else:
+        depth_note = "各自 topic 的 probe_depth_max（见上面提纲）"
+    # 拒答上限只对"这个人有拒答倾向"的场次写。无条件写等于暗示所有受访者都可以拒，
+    # 与"给受访者可数配额就会污染回答"是同一类错误，只是发生在主持人这一侧。
+    refusal_note = (
+        f"**但整场最多拒 {REFUSAL_CAP} 个 topic**：这个人有拒答倾向，不是拒完全部；"
+        "超了就把剩下的问题照常答完（脚本会数出超限的人并告警）。"
+        if mode == "refusing" else "")
+    # 浮现型受众的门槛在骨架里已经除过三：卡上再写一句"敷衍型按其三分之一"，
+    # 主持人会以为 {min_chars} 还要再除一次（真跑 p002 卡上写着"不少于 120 字
+    # （敷衍型按其三分之一）"——120 已经是除完的值）。把这件事说成"已算好"而不是
+    # 留一个可再除的规则。
+    floor_note = ("（这已经是敷衍型的三分之一下限，不要再除）"
+                  if mode == "perfunctory" else "（敷衍型人设的这一项已由脚本按人算好）")
+    return DIALOGUE_TASK_TEMPLATE.format(
+        pid=pid, wave=wave,
+        guide_sha=guide_sha or "未记录",
+        topics_block=render_topics_block(guide, questions, depths),
+        limits_block=render_limits_block(guide),
+        transcript_rel=transcript_rel,
+        depth_note=depth_note,
+        n_main=budget["n_main"], n_topics=budget["n_topics"],
+        max_probes=budget["max_probes"], max_turns=budget["max_turns"],
+        max_rows=budget["max_turns"] * 2,
+        override_note=("，已用 --max-turns 覆盖默认值 "
+                       f"{budget['max_turns_default']}") if budget["max_turns_overridden"] else "",
+        min_chars=min_chars,
+        floor_note=floor_note,
+        refusal_note=refusal_note,
+        respondent_context=respondent_context,
+    )
+
+
 def render_joint_prompt(
     members: List[Tuple[Dict[str, str], Optional[str]]],
     concept: str,
@@ -614,11 +922,21 @@ def load_joint_groups(path: str, pids: List[str]) -> List[Dict[str, Any]]:
     ]
 
 
-def estimate_tokens(task_text: str, replicates: int) -> Dict[str, int]:
-    """Rough estimate so the agent can warn about cost BEFORE spawning subagents."""
+def estimate_tokens(task_text: str, replicates: int, turns: int = 1) -> Dict[str, int]:
+    """Rough estimate so the agent can warn about cost BEFORE spawning subagents.
+
+    turns > 1 means dialogue mode: every turn re-sends context, so the input
+    side grows with the turn count instead of being a one-off.
+    """
     text = task_text + SYSTEM_PROMPT
-    input_tokens = int(len(text) / 1.5) + SUBAGENT_OVERHEAD_TOKENS
-    output_tokens = 600 * max(replicates, 1)
+    base_input = int(len(text) / 1.5) + SUBAGENT_OVERHEAD_TOKENS
+    if turns > 1:
+        per_turn_input = 500   # 人设 + 材料 + 上一轮问答，粗估
+        input_tokens = base_input + per_turn_input * (turns - 1)
+        output_tokens = 220 * turns * max(replicates, 1)
+    else:
+        input_tokens = base_input
+        output_tokens = 600 * max(replicates, 1)
     return {"input": input_tokens, "output": output_tokens, "total": input_tokens + output_tokens}
 
 
@@ -677,7 +995,19 @@ def main() -> int:
     parser.add_argument("--research-strict", action="store_true",
                         help="Fail if any persona lacks its own brief/snippets")
     parser.add_argument("--research-max-snippets", type=positive_int, default=3)
-    parser.add_argument("--replicates", type=positive_int, default=2)
+    parser.add_argument("--replicates", type=positive_int, default=None,
+                        help="Independent re-answers per persona (default 2; dialogue mode is 1, use --wave for waves)")
+    parser.add_argument("--dialogue", action="store_true",
+                        help="Dialogue mode: render a per-interview host card driven by guide.json; "
+                             "the transcript (not results/<id>.json) is the artifact")
+    parser.add_argument("--guide", help="01_brief/guide.json; required with --dialogue")
+    parser.add_argument("--wave", type=positive_int, default=1,
+                        help="Interview wave for the transcript name; one run holds one wave "
+                             "(pre/post = two run dirs), see SKILL.md 6e")
+    parser.add_argument("--max-probes", type=positive_int, default=DIALOGUE_DEFAULT_MAX_PROBES,
+                        help="Probe depth cap per question; effective depth = min(topic depth, this)")
+    parser.add_argument("--max-turns", type=positive_int,
+                        help="Whole-interview turn cap; defaults to n_main + sum(effective depths)")
     parser.add_argument("--scale", default="purchase_intent",
                         help="Scoring scale tag, passed through to scoring/reporting")
     parser.add_argument("--research-type", default="general",
@@ -694,8 +1024,42 @@ def main() -> int:
     parser.add_argument("--prompts-out", help="Optional JSONL of every rendered prompt")
     args = parser.parse_args()
 
-    if args.replicates < 1:
+    if args.dialogue:
+        # 对话模式下 replicate 不是"多答几遍"，而是一波一场访谈；两者混用会让
+        # 同一个 transcript 被两波覆盖。所以：replicates 只能是 1，波次用 --wave。
+        if args.replicates and args.replicates > 1:
+            raise SystemExit(
+                "--dialogue 不支持 --replicates > 1：一波一场访谈，前后测用 --wave 分波次")
+        replicates = args.replicates or 1
+    else:
+        replicates = args.replicates or 2
+    if replicates < 1:
         raise SystemExit("--replicates must be at least 1")
+
+    guide: Dict[str, Any] = {}
+    guide_sha = ""
+    budget: Dict[str, Any] = {}
+    if args.dialogue:
+        if not args.guide:
+            raise SystemExit("--dialogue requires --guide: 逐轮访谈要有提纲，否则主持人只能自由发挥")
+        guide_path = Path(args.guide)
+        if not guide_path.is_file():
+            raise SystemExit(f"guide.json not found: {guide_path}")
+        guide = json.loads(guide_path.read_text(encoding="utf-8"))
+        if not guide_topics(guide):
+            raise SystemExit("guide.json has no topics; run validate.py interview first")
+        guide_sha = f"sha256:{hashlib.sha256(guide_path.read_bytes()).hexdigest()}"
+        budget = dialogue_budget(guide, args.max_probes, args.max_turns)
+        if budget["max_turns"] < budget["n_main"]:
+            # 卡上会同时写"主问 6 条"和"整场上限 3 轮"，主持人只能二选一：
+            # 要么违反预算，要么漏题。两种都不该让它开跑。
+            raise SystemExit(
+                f"--max-turns {budget['max_turns']} 少于主问数 {budget['n_main']}："
+                f"一场访谈连提纲里的题都问不完（至少 {budget['n_main']}）")
+    elif args.guide:
+        raise SystemExit("--guide only applies to --dialogue")
+    if args.dialogue and args.joint_groups:
+        raise SystemExit("--dialogue 不支持联合访谈：一组多人轮流对话会破坏一人一场的隔离")
 
     concept = read_concept(args.concept)
     personas = read_personas(args.personas)
@@ -728,7 +1092,12 @@ def main() -> int:
     crit_block = criteria_block(criteria)
     web_check = bool((plan.get("answers") or {}).get("web_check")) if plan else False
     shares = ((plan.get("answers") or {}).get("modes") or {}) if plan else {}
-    mode_map = assign_answer_modes(pids, shares) if plan else {}
+    # 拒答是**对话模式的能力**：只有逐轮 transcript 才有 `refused` 通道。
+    # 问卷模式（含联合访谈）一次答完，没有那一行可标，分一个拒答人等于让他的
+    # 拒答句以普通短答的身份进入评分——账本里查不到，报告里看不出。
+    mode_map = (assign_answer_modes(pids, shares, allow_refusing=bool(args.dialogue))
+                if plan else {})
+    refusing_downgraded = bool(plan and not args.dialogue and shares.get("refusing"))
 
     research = load_research(args.research) if args.research else {}
     if args.research_strict:
@@ -739,6 +1108,8 @@ def main() -> int:
     tasks_root = Path(args.tasks_dir) if args.tasks_dir else Path(args.out).parent / "interviews"
     (tasks_root / "tasks").mkdir(parents=True, exist_ok=True)
     (tasks_root / "results").mkdir(parents=True, exist_ok=True)
+    if args.dialogue:
+        (tasks_root / "transcripts").mkdir(parents=True, exist_ok=True)
 
     joint_groups: List[Dict[str, Any]] = []
     if args.joint_groups:
@@ -755,6 +1126,7 @@ def main() -> int:
     prompts: List[Dict[str, Any]] = []
     responses: List[Dict[str, Any]] = []
     task_entries: List[Dict[str, Any]] = []
+    stale_cards: List[str] = []
     token_totals = {"input": 0, "output": 0, "total": 0}
 
     for idx, persona in enumerate(personas):
@@ -773,28 +1145,69 @@ def main() -> int:
         base_prompt = render_prompt(persona, concept, args.price, block, question_items,
                                     criteria=crit_block, style=style, web=web_check)
 
-        task_text = render_task_md(pid, base_prompt, args.replicates, result_rel, floor,
-                                   question_items=question_items)
-        resumed = pid in done_ids
+        if args.dialogue:
+            # 对话模式：任务卡是给主持人的，不是给受访者的。受访者只拿到人设、
+            # 材料与当轮那一句，看见提纲就等于背台词。
+            transcript_rel = f"transcripts/{pid}__w{args.wave}.jsonl"
+            respondent_context = DIALOGUE_RESPONDENT_TEMPLATE.format(
+                persona_block=render_persona_block(persona),
+                research_block=block,
+                concept=concept,
+                price_block=f"\n【价格 / 条件】\n{args.price}\n" if args.price.strip() else "",
+                criteria_block=crit_block.strip(),
+                style_block=style.strip(),
+            )
+            task_text = render_dialogue_task_md(
+                pid, args.wave, guide, question_items, respondent_context,
+                transcript_rel, budget, floor, mode=mode or "", guide_sha=guide_sha)
+            resumed = (tasks_root / transcript_rel).is_file()
+            # 续跑只按"transcript 在不在"判断，所以提纲改过之后旧卡会被静默沿用：
+            # 卡里问的是旧题，账本按新提纲核算，两边对不上而没有任何一处报错。
+            # 不自动覆盖（会打断进行中的访谈），只把差异说出来。
+            if resumed and guide_sha:
+                card = tasks_root / "tasks" / f"{pid}.md"
+                head = card.read_text(encoding="utf-8")[:400] if card.is_file() else ""
+                found = re.search(r"提纲指纹 `([^`]+)`", head)
+                if not found or found.group(1) != guide_sha:
+                    stale_cards.append(pid)
+            result_rel = transcript_rel
+        else:
+            transcript_rel = ""
+            resumed = pid in done_ids
+            task_text = render_task_md(pid, base_prompt, replicates, result_rel, floor,
+                                       question_items=question_items)
         if not resumed:
             (tasks_root / "tasks" / f"{pid}.md").write_text(task_text, encoding="utf-8")
-        est = estimate_tokens(task_text, args.replicates) if not resumed else {"input": 0, "output": 0, "total": 0}
+        est = (estimate_tokens(task_text, replicates,
+                               turns=budget["max_turns"] if args.dialogue else 1)
+               if not resumed else {"input": 0, "output": 0, "total": 0})
         for key in token_totals:
             token_totals[key] += est[key]
-        task_entries.append({
+        entry: Dict[str, Any] = {
             "persona_id": pid,
             "task_file": f"tasks/{pid}.md",
             "result_file": result_rel,
-            "replicates": args.replicates,
+            "replicates": replicates,
             "min_answer_chars": floor,
             "answer_mode": mode or "deliberate",
             "resumed": resumed,
             "research_snippet_count": len(snippets),
             "has_brief": bool((item or {}).get("brief")),
             "est_tokens": est,
-        })
+        }
+        if args.dialogue:
+            entry.update({
+                "interview_mode": True,
+                "wave": args.wave,
+                "transcript": transcript_rel,
+                "guide_id": str(guide.get("guide_id") or ""),
+                "guide_sha256": guide_sha,
+                "max_turns": budget["max_turns"],
+                "probe_depth_max": budget["effective_depth"],
+            })
+        task_entries.append(entry)
 
-        for replicate in range(1, args.replicates + 1):
+        for replicate in range(1, replicates + 1):
             note = f"第 {replicate} 轮：按任务文件“多轮怎么答”里的第 {replicate} 条作答，情境与其它轮不同。"
             prompts.append({
                 "persona": persona,
@@ -803,10 +1216,12 @@ def main() -> int:
                 "research_type": args.research_type,
                 "research_snippet_count": len(snippets),
                 "stateless_request": True,
-                "prompt": render_prompt(persona, concept, args.price, block, question_items, note,
-                                        criteria=crit_block, style=style, web=web_check),
+                "dialogue": bool(args.dialogue),
+                "prompt": (respondent_context if args.dialogue
+                           else render_prompt(persona, concept, args.price, block, question_items, note,
+                                              criteria=crit_block, style=style, web=web_check)),
             })
-            responses.append({
+            answers_entry: Dict[str, Any] = {
                 "persona": persona,
                 "concept": concept,
                 "price": args.price,
@@ -820,7 +1235,16 @@ def main() -> int:
                 "research_snippet_count": len(snippets),
                 "response": "",
                 "qa": [],
-            })
+            }
+            if args.dialogue:
+                answers_entry.update({
+                    "interview_mode": True,
+                    "wave": args.wave,
+                    "transcript": transcript_rel,
+                    "guide_id": str(guide.get("guide_id") or ""),
+                    "guide_sha256": guide_sha,
+                })
+            responses.append(answers_entry)
 
     # Controlled joint interviews: one subagent plays all members of ONE group
     # and negotiates. This is the deliberate exception to one-person isolation.
@@ -836,12 +1260,12 @@ def main() -> int:
         result_rel = f"results/{gid}.json"
         # Two people negotiating writes more than one person answering.
         floor = max(args.min_answer_chars, 500)
-        task_text = render_joint_task_md(gid, members, joint_prompt, args.replicates,
+        task_text = render_joint_task_md(gid, members, joint_prompt, replicates,
                                          result_rel, floor, question_items=question_items)
         resumed = gid in done_ids
         if not resumed:
             (tasks_root / "tasks" / f"{gid}.md").write_text(task_text, encoding="utf-8")
-        est = estimate_tokens(task_text, args.replicates) if not resumed else {"input": 0, "output": 0, "total": 0}
+        est = estimate_tokens(task_text, replicates) if not resumed else {"input": 0, "output": 0, "total": 0}
         for key in token_totals:
             token_totals[key] += est[key]
         task_entries.append({
@@ -850,7 +1274,7 @@ def main() -> int:
             "members": group["members"],
             "task_file": f"tasks/{gid}.md",
             "result_file": result_rel,
-            "replicates": args.replicates,
+            "replicates": replicates,
             "min_answer_chars": floor,
             "answer_mode": "deliberate",
             "resumed": resumed,
@@ -860,7 +1284,9 @@ def main() -> int:
             "id": gid, "archetype": "联合访谈组", "joint": True,
             "members": group["members"], "note": group.get("note"),
         }
-        for replicate in range(1, args.replicates + 1):
+        # 用算好的 replicates，不用 args.replicates：后者默认 None（对话模式下由
+        # 骨架自己定），`None + 1` 会让 --joint-groups 直接 TypeError 崩掉。
+        for replicate in range(1, replicates + 1):
             prompts.append({
                 "persona": joint_persona,
                 "joint": True,
@@ -901,6 +1327,8 @@ def main() -> int:
         "plan": args.plan or "",
         "plan_criteria": [c.get("label") for c in criteria],
         "answer_modes": {pid: mode_map.get(pid, "deliberate") for pid in pids},
+        "refusing_downgraded": refusing_downgraded,
+        "task_stale": sorted(stale_cards),
         "web_check": web_check,
         "joint_groups": joint_groups,
         "resume": bool(args.resume),
@@ -910,7 +1338,7 @@ def main() -> int:
         "questions_dropped": questions_dropped,
         "price": args.price,
         "n_personas": len(personas),
-        "replicates": args.replicates,
+        "replicates": replicates,
         "min_answer_chars": args.min_answer_chars,
         "tasks_dir": str(tasks_root),
         "tasks": task_entries,
@@ -923,8 +1351,21 @@ def main() -> int:
             "把 tasks/<id>.md 分别交给一个独立无状态子代理（单人任务一人一个，绝不合并到同一上下文）；"
             "唯一例外是联合任务 tasks/J*.md——一个子代理同时扮演该组的全部成员并协商。"
             "每个子代理把结果写到 results/<id>.json；全部完成后运行 collect_interviews.py。"
+            if not args.dialogue else
+            "tasks/<id>.md 是**主持人**任务卡，一人一场，绝不合并到同一上下文；"
+            "主持人每轮只把「人设+材料+当轮那一句」发给他自己的受访者子代理，"
+            "把两边原话逐行追加到 tasks_dir/transcripts/<pid>__w<n>.jsonl（不要写 prev）；"
+            "全部访谈结束后运行 collect_interviews.py --transcripts <那个目录>。"
         ),
     }
+    if args.dialogue:
+        manifest["dialogue"] = {
+            "guide": str(args.guide or ""),
+            "guide_sha256": guide_sha,
+            "wave": args.wave,
+            "budget": budget,
+            "transcripts_dir": str(tasks_root / "transcripts"),
+        }
     if research:
         manifest["research"] = research_audit(research, personas)
     manifest_path = tasks_root / "manifest.json"
@@ -939,12 +1380,15 @@ def main() -> int:
         "n_joint_groups": len(joint_groups),
         "n_resumed": n_resumed,
         "resume": bool(args.resume),
-        "replicates": args.replicates,
+        "replicates": replicates,
+        "dialogue": bool(args.dialogue),
         "n_questions": len(question_items),
         "questions_source": args.questions or "fallback_example",
         "plan": args.plan or "",
         "plan_criteria": len(criteria),
         "answer_modes": {m: sum(1 for v in mode_map.values() if v == m) for m in ANSWER_MODES if m in mode_map.values()},
+        "refusing_downgraded": refusing_downgraded,
+        "task_stale": sorted(stale_cards),
         "web_check": web_check,
         "manifest": str(manifest_path),
         "token_estimate": manifest["token_estimate"],
@@ -956,6 +1400,18 @@ def main() -> int:
     }
     if research:
         summary["research"] = manifest["research"]
+    if args.dialogue:
+        summary["dialogue"] = manifest["dialogue"]
+    if refusing_downgraded:
+        summary["refusing_note"] = (
+            "plan 里写了 refusing 份额，但本次不是 --dialogue：问卷模式没有 refused 通道，"
+            "拒答句会以普通短答的身份进入评分，所以该份额已并回 deliberate。"
+            "要测拒答，用 --dialogue 跑。")
+    if stale_cards:
+        summary["task_stale_note"] = (
+            f"{len(stale_cards)} 张任务卡是按另一份提纲生成的（transcript 已存在，"
+            "所以没有重写）。卡里问的和账本核算的会对不上——换 --tasks-dir 重开，"
+            "或删掉这些 transcript 再跑。")
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 

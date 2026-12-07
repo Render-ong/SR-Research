@@ -1,0 +1,26 @@
+{
+  "_readme": [
+    "访谈提纲（guide.json）。Agent 写，validate.py interview 校验，主持人逐 turn 按它提问。",
+    "qid 必须来自 01_brief/questions.json，且在每个 topic 里最多出现一次、全部都要出现。",
+    "追问不写进 questions.json：其 ask_id 由规则生成 <qid>-p<k>，k 从 1 开始。",
+    "questions_sha256 填 01_brief/questions.json 的原始字节 sha256；改了题面就要改这一项，否则关卡会拦。",
+    "stop_rules.max_turns 留 null 时按「主问总数 + Σ min(probe_depth_max, --max-probes)」算（单位是轮问答，一轮 = transcript 2 行），不写死。"
+  ],
+  "guide_id": "pricing-2026-12",
+  "version": 1,
+  "questions_sha256": "填 01_brief/questions.json 的 sha256（sha256sum 或 python -c 算）",
+  "topics": [
+    {
+      "topic_id": "T1",
+      "label": "现在这扇窗的状况",
+      "main_qids": ["q1", "q2"],
+      "probe_targets": ["具体是哪一段难受", "上一次发生是什么时候"],
+      "probe_depth_max": 3,
+      "off_limits": []
+    }
+  ],
+  "global_off_limits": ["政治", "宗教"],
+  "stop_rules": {
+    "max_turns": null
+  }
+}

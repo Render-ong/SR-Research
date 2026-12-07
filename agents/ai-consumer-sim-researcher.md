@@ -112,7 +112,7 @@ python $S/run_store.py init \
 - `decision`：这次定什么？3–5 条判据算答到？其中一条问**放弃条件**。
 - `people`：谁必须在场、每类为什么不能少、从哪找到、用什么筛。
 - `place`：结论依赖地方吗？依赖就写 `bounded` + 具体地名 + 依赖项。
-- `answers`：六种回答方式占比（认真算账/凭感觉/跟风/习惯/受限/敷衍）+ 要不要联网核实。
+- `answers`：七种回答方式占比（认真算账/凭感觉/跟风/习惯/受限/敷衍/拒答）+ 要不要联网核实。拒答只在 `--dialogue` 生效；问卷模式没有 `refused` 通道，那份份额会并回认真算账并报 `refusing_downgraded`。
 
 写完**再攻击自己一遍**：`self_check.likely_failures` 至少两条"这份研究最可能错在哪"。脚本查不到这个，只有我能查。然后跑机械自检——**这一遍只查计划本体**（人设和问题还没写，带 `--personas` / `--questions` 只会因为读不到文件而报错）：
 
@@ -268,7 +268,15 @@ python skills/ssr-market-research/scripts/collect_interviews.py \
 
 `collect_interviews.py` 是唯一合流点：按 `persona×replicate` 回填 `response`（评分用）与逐题 `qa`（附录用），检查缺失、过短、纯数字、占位文本、跨人设雷同、多轮换措辞（3-gram 重合度）。同时写 `04_interviews/qa_matrix.csv`（一题一行，UTF-8 BOM，Excel 可开）——报告附录三张表照它抄，不要手打。带 `--plan` 时额外出判据覆盖、回答方式、联网核实三张表——**"声称核实却给不出来源"会单列**。敷衍者按 120 字下限算，不要因为写得少就当不合格。`--strict` 遇硬问题失败，`--strict-diversity` 连"高度雷同"也阻断。**体检未通过不要评分。**
 
-**本步的追问子步骤（对应 SKILL 6d，可选，定性阶段做；WorkBuddy 原生能力，不加脚本）**：抽检或定性阅读发现某些回答含糊、矛盾、判据没谈透时，挑 2–3 个对结论影响最大的人，**另起一个同人设子代理**、把 `tasks/<pid>.md` 与原答一起贴给它，追加 2–3 个针对性追问（"你刚才说贵，贵在哪？""为什么这么想？"）。**这不是恢复对话历史**，子代理无状态，原答必须显式贴入。追问对（人设编号 + 原答摘录 + 追问 + 深挖回答，标"AI 生成"）写进 `06_analysis/followups.md`，原始 results 不改写。**追问只进定性分析，不进评分**；多轮是独立重答测稳定性，追问是顺着上一答深挖——目的相反、机制分开，追问对不得混进 replicate。模板见 `references/PROMPT_TEMPLATES.md` 第 8 节。
+**对话模式（`--dialogue`，逐轮访谈；与上面的问卷式并行，不替代）**：问卷模式是"一次给全部问题、一次答完"，追问写在附录、不进评分。要拿到"被追问之后才说出口的话"，必须走对话模式——**一场访谈一个主持人子代理**，主持人按 `01_brief/guide.json` 逐轮只发一句，受访者子代理**只看得见当轮那一句**（看不见别的问题、看不见别人的回答）。产物换成四件：`01_brief/guide.json`（提纲：topic / 主问 / 追问方向 / 禁区 / 层数上限）、`04_interviews/transcripts/<pid>__w1.jsonl`（逐轮原话，`collect` 封存时逐行加哈希链）、`04_interviews/coverage.json`（话题覆盖四态账本）、`qa_matrix.csv` 多一列 `probe_level`。
+
+- 顺序固定：`validate.py interview` → `run_store.py init --dialogue --guide` → `run_survey.py --dialogue` → 逐场主持 → `collect_interviews.py --transcripts`。
+- `ask_id` 是**唯一的判定依据**：主问 = `qid` 本身，第 k 层追问 = `<qid>-p<k>`。覆盖与漂移全靠它反查 `guide.json`，**不需要语义判断**。
+- 主持人**不写 `prev`**——LLM 算不出 sha256，手写必然整链崩。`prev` 由 `collect_interviews.py` 封存时补。封存后**只能往后追加**（下次 collect 会把尾部接进链）；改、插、删已封存的行，`chain_broken` 立刻报。
+- 成本约 6–8 倍 token（1 人 1 次 → 1 人 8–24 次），先 12 人试跑再放量。
+- 完整契约见 `SKILL.md` §6e。
+
+**本步的追问子步骤（对应 SKILL 6d，可选，定性阶段做；WorkBuddy 原生能力，不加脚本）**：抽检或定性阅读发现某些回答含糊、矛盾、判据没谈透时，挑 2–3 个对结论影响最大的人，**另起一个同人设子代理**、把 `tasks/<pid>.md` 与原答一起贴给它，追加 2–3 个针对性追问（"你刚才说贵，贵在哪？""为什么这么想？"）。**这不是恢复对话历史**，子代理无状态，原答必须显式贴入。追问对（人设编号 + 原答摘录 + 追问 + 深挖回答，标"AI 生成"）写进 `06_analysis/followups.md`，原始 results 不改写。**追问只进定性分析，不进评分**；多轮是独立重答测稳定性，追问是顺着上一答深挖——目的相反、机制分开，追问对不得混进 replicate。模板见 `references/PROMPT_TEMPLATES.md` 第 8 节。**对话模式已内生这件事，不需要再做本节**（两者别叠，会重复追问同一件事）。
 
 ### 第 6 步：SSR 评分
 
@@ -502,6 +510,10 @@ output/runs/<run_id>/
 - 在 `provenance`（来源/方法/真人样本量/采集时间/复核人）未写全时，把 `ceiling.source` 写成 `measured`——`calibrate.py` 会硬拒，包括拒绝把示例基准文件当真人数据；
 - 人设来源判为 **C（纯合成）或 `unknown`** 时，声称结果「具有代表性 / 代表目标人群 / 普遍如此」，或据此推总体的量级；
 - 披露清单里复核人写占位词（待定 / TBD / 无 / 我 / agent 之类），或 `calibration.status` 与 `09_calibration/calibration.json` 对不上账。
+- **对话模式**：改、插、删 `04_interviews/transcripts/*.jsonl` 里已封存的行（哈希链会崩，`collect` 判 `invalid`），或自己往行里写 `prev`——`prev` 由 `collect_interviews.py` 封存时补，LLM 算不出 sha256。**往后追加是允许的**，那是访谈还没谈完；在被封存的历史里动手脚不行；
+- **对话模式**：把 `coverage.json` 的 `refused` 写成 `unasked`（或反过来）。问了明确拒答 ≠ 根本没问，也 ≠ 答得太短（`thin`）；三种都写不对，读者会把"没问到"当成"不愿说"；
+- **对话模式**：引语跨轮拼接（上半句取第 2 轮、下半句取第 5 轮），或把不属于同一句的片段合并成一句——`verify` 去标点后做连续子串比对，会判 `not_found` 并阻断；
+- **对话模式**：在 `ask_id` 上造假，把主问改标成 `<qid>-p1` 以冒充"追问过"。脚本能挡的是映射失效（`guide_drift`）与 `kind`/层级自相矛盾（`probe_level_mismatch`）；**两者都写得自洽时脚本挡不住**——这条是硬规则，别把检查当许可。
 
 **方法局限**：锚定语句是人工优化的，对结果有影响；人设信息缺失会削弱区分能力；无法捕捉真实预算、渠道、库存、营销曝光与文化语境；高客单、重体验、强本地化产品只能做第一轮反对意见与卖点筛选；不同人群维度的稳定性不一致，不能作为细分市场的定论。
 

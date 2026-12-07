@@ -36,11 +36,12 @@ from typing import Any, Dict, List, Tuple
 # income does this persona actually have". Kept as an import rather than a
 # second copy because a divergence here silently mis-buckets the whole segment
 # table (e.g. "8000-12000元/月" is 9.6万–14.4万, not 8000万).
-from validate import parse_money
+from validate import normalize_questions, parse_money
 
 FOLDERS = [
     "00_meta", "01_brief", "02_personas", "03_research",
     "04_interviews", "04_interviews/tasks", "04_interviews/results",
+    "04_interviews/transcripts",
     "05_scores", "06_analysis", "07_report", "99_logs",
 ]
 
@@ -70,7 +71,26 @@ OPTIONAL = [
     ("提示词留档", "04_interviews/prompts.jsonl"),
     ("披露清单", "01_brief/disclosure.json"),
     ("人设来源", "02_personas/personas_meta.json"),
+    # 对话模式（interview_mode=true）下这两项由 verify 单独强制，不在这里——
+    # 旧档案没有它们，列进 OPTIONAL 才不会让它们冒充"必备"。
+    ("访谈提纲", "01_brief/guide.json"),
+    ("探测账本", "04_interviews/coverage.json"),
 ]
+
+# 对话模式必须有、问卷模式不该有的东西。动态算，不往 REQUIRED 里塞——
+# 否则所有归档 run 会在升级后被追溯性判死（硬线 1）。
+DIALOGUE_REQUIRED = [
+    ("访谈提纲", "01_brief/guide.json"),
+    ("对话记录目录", "04_interviews/transcripts"),
+    ("探测账本", "04_interviews/coverage.json"),
+]
+
+
+def required_entries(meta: Dict[str, Any]) -> List[Tuple[str, str]]:
+    entries = list(REQUIRED)
+    if meta.get("interview_mode") is True:
+        entries.extend(DIALOGUE_REQUIRED)
+    return entries
 
 DEFAULT_DIMS = ["archetype", "age", "income", "role", "budget", "location"]
 
@@ -424,6 +444,19 @@ def cmd_init(args: argparse.Namespace) -> int:
     if getattr(args, "anchor_set_id", ""):
         meta["anchor_set_id"] = args.anchor_set_id
     meta.setdefault("anchor_set_id", "")
+    # 对话模式：一份提纲对应一场一场的访谈。guide_sha256 与 anchor_sha256 同类——
+    # id 是人手打的，哈希是内容算出来的，改了提纲里的一个字就变。
+    if getattr(args, "dialogue", False):
+        meta["interview_mode"] = True
+    else:
+        meta.setdefault("interview_mode", False)
+    guide_arg = getattr(args, "guide", "") or ""
+    if guide_arg:
+        guide_path = Path(guide_arg)
+        if not guide_path.is_file():
+            raise SystemExit(f"--guide not found: {guide_path}")
+        meta["guide_sha256"] = f"sha256:{sha256_of(guide_path)}"
+    meta.setdefault("guide_sha256", "")
     # 新档案自动开披露关卡；旧档案没有这个键，verify 就不按新标准要求它，
     # 这样「旧档案照样能 verify」这条设计目标还成立。
     meta.setdefault("disclosure_required", True)
@@ -745,6 +778,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     persona_scores: Dict[str, List[float]] = defaultdict(list)
     persona_urls: Dict[str, set] = defaultdict(set)
     persona_meta: Dict[str, Dict[str, Any]] = {}
+    dialogue_run = False
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             raise SystemExit(
@@ -763,6 +797,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 f"scores.json responses[{idx}].score={value} is outside the 1-5 scale")
         persona_scores[pid].append(value)
         persona_meta[pid] = persona
+        if meta.get("interview_mode"):
+            dialogue_run = True
         for url in meta.get("research_urls") or []:
             if url:
                 persona_urls[pid].add(url)
@@ -903,7 +939,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not overall["is_true_ssr"]:
         warnings.append("本次评分不是 SSR（词典近似），只能用于流程验证，不能用于结论。")
     if not stability["available"]:
-        warnings.append("每人只有 1 轮回答，稳定性不可用；建议 --replicates 2。")
+        # 对话模式一班一波、一场一次，`--replicates` 本来就会被拒（见 run_survey.py）。
+        # 在这里还劝人加 replicate，等于把人引到一个必然报错的参数上。
+        warnings.append(
+            "每人只有 1 轮回答，稳定性不可用；对话模式一班一波就是 1 轮，"
+            "要更稳的区间就加人设或分波次（--wave），不要用 --replicates。"
+            if dialogue_run else
+            "每人只有 1 轮回答，稳定性不可用；建议 --replicates 2。")
     if research["used"] and not research["all_personas_distinct"]:
         warnings.append("存在人设拿到相同 URL 集合，资料差异化不足。")
     if research["has_placeholder_material"]:
@@ -1072,6 +1114,7 @@ STUDY_CONTRACT = [
     ("anchor_sha256", "锚定集内容"),
     ("embedding_model", "嵌入模型"),
     ("is_true_ssr", "评分内核"),
+    ("guide_sha256", "访谈提纲"),
 ]
 
 
@@ -1188,6 +1231,7 @@ def check_study(study_dir: Path) -> Dict[str, Any]:
             "anchor_set_id": str(meta.get("anchor_set_id")
                                  or scores.get("anchor_set_id") or ""),
             "anchor_sha256": str(scores.get("anchor_sha256") or ""),
+            "guide_sha256": str(meta.get("guide_sha256") or ""),
             "n_responses": scores.get("n_responses"),
             "n_personas": len(load_personas(run_dir)),
         })
@@ -1201,6 +1245,15 @@ def check_study(study_dir: Path) -> Dict[str, Any]:
         problems.append(
             "有方案缺锚定集哈希而其他方案有（" + "、".join(unhashed[:5]) + "）："
             "无法证明这几个方案用的是同一把尺子，重新用当前脚本评分再合并统计。")
+
+    guided = [r for r in rows if r.get("guide_sha256")]
+    unguided = [r["id"] for r in rows if not r.get("guide_sha256")]
+    if guided and unguided:
+        # 同一个 study 里一半走对话、一半走问卷（或对话但没记提纲哈希）：
+        # 提案不同，得到的回答形态也不同，不能当成一对可比方案。
+        problems.append(
+            "有方案没有访谈提纲哈希而其他方案有（" + "、".join(unguided[:5]) + "）："
+            "对话模式与问卷模式的回答形态不同，不能放进同一个 study 比较。")
 
     shared: Dict[str, Any] = {}
     for key, label in STUDY_CONTRACT:
@@ -1337,13 +1390,74 @@ def make_zip(run_dir: Path, zip_path: Path) -> int:
     return count
 
 
+# ---------------------------------------------------------------------------
+# 引语溯源（对话模式）：报告里的「…」——p003 要能在 p003 的对话里找到出处
+# ---------------------------------------------------------------------------
+
+# 报告模板写的是 `>「原话」——p003`。只认这种带署名的引语；没有署名的引语
+# 本来就无法溯源，属于写报告的人该改的格式问题，不是脚本能补的。
+QUOTE_PATTERN = re.compile(
+    r"[「“](?P<quote>[^」”\n]{4,})[」”]\s*[—–-]{1,2}\s*(?P<pid>[A-Za-z0-9][A-Za-z0-9_-]*)")
+QUOTE_MIN_CHARS = 20
+
+
+def _norm_quote(text: str) -> str:
+    """去标点与空白，只留字词。引语与回答两边都这么归一，才谈得上"连续子串"。"""
+    return re.sub(r"[\s\W_]+", "", str(text or ""), flags=re.UNICODE)
+
+
+def parse_report_quotes(text: str) -> List[Tuple[str, str]]:
+    return [(m.group("quote").strip(), m.group("pid")) for m in QUOTE_PATTERN.finditer(text)]
+
+
+def respondent_texts(transcripts_dir: Path) -> Dict[str, List[str]]:
+    """pid -> 他所有波次里说过的原话（已归一，只留 respondent 的非拒答 turn）。"""
+    said: Dict[str, List[str]] = {}
+    for path in sorted(transcripts_dir.glob("*.jsonl")):
+        pid = path.stem.split("__w", 1)[0]
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if str(row.get("speaker")) != "respondent" or row.get("refused") is True:
+                continue
+            text = _norm_quote(row.get("text"))
+            if text:
+                said.setdefault(pid, []).append(text)
+    return said
+
+
+def check_quote(quote: str, texts: List[str]) -> str:
+    """"ok" / "short" / "not_found"。
+
+    连续子串是硬条件：跨 turn 拼接、跨人设拼接、润色过的句子都对不上。
+    长度门槛按 turn 自身矮化（min(20, 0.6×turn 净字数)），否则敷衍型人设
+    那些 40 字的回答永远无法被引用——把"答得短"判成"造假"是错的。
+    """
+    wanted = _norm_quote(quote)
+    if not wanted:
+        return "not_found"
+    verdict = "not_found"
+    for text in texts:
+        if wanted in text:
+            floor = min(QUOTE_MIN_CHARS, math.ceil(0.6 * len(text)))
+            if len(wanted) >= floor:
+                return "ok"
+            verdict = "short"
+    return verdict
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     if not run_dir.is_dir():
         raise SystemExit(f"run dir not found: {run_dir}")
     meta = read_json(run_dir / "00_meta" / "run.json", {}) or {}
 
-    missing = [(label, rel) for label, rel in REQUIRED if not (run_dir / rel).exists()]
+    missing = [(label, rel) for label, rel in required_entries(meta)
+               if not (run_dir / rel).exists()]
     problems: List[str] = [f"missing required: {rel}" for _, rel in missing]
 
     responses_path = run_dir / "04_interviews" / "responses.json"
@@ -1424,6 +1538,29 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"qa_matrix.csv still has {legacy_rows} legacy row(s) while {no_qa} entries carry "
                 "no per-question answers; the appendix cannot be expanded. Re-run the personas "
                 "that ignored the qa[] schema")
+        # qid 外键：行数对得上不代表行是对的。一个凭空写出来的 qid 会让"逐题展开"
+        # 看起来齐备，实际上那一列永远对不上题面。
+        questions_obj = read_json(run_dir / "01_brief" / "questions.json", None)
+        known_qids: List[str] = []
+        for pos, item_q in enumerate(((normalize_questions(questions_obj) or {}).get("questions") or []),
+                                     start=1):
+            known_qids.append(str(item_q.get("qid") or f"q{pos}")
+                              if isinstance(item_q, dict) else f"q{pos}")
+        if qa_csv_ok and known_qids:
+            unknown_qids: List[str] = []
+            with qa_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in list(csv.reader(handle))[1:]:
+                    if len(row) < 3 or row[2] in ("legacy", ""):
+                        continue
+                    if row[2] not in known_qids and row[2] not in unknown_qids:
+                        unknown_qids.append(row[2])
+            if unknown_qids:
+                problems.append(
+                    "qa_matrix.csv 里有不在 01_brief/questions.json 的 qid："
+                    + "、".join(unknown_qids[:5])
+                    + "；逐题展开会错位，重跑 collect_interviews.py")
+            if unknown_qids:
+                qa_checks["unknown_qids"] = unknown_qids[:10]
         qa_checks.update({
             "csv": str(qa_csv),
             "rows": qa_rows,
@@ -1431,6 +1568,109 @@ def cmd_verify(args: argparse.Namespace) -> int:
             "legacy_rows": legacy_rows,
             "entries_without_qa": no_qa,
         })
+
+    # --- 对话模式 ---------------------------------------------------------
+    # transcript 是原始记录，coverage 是从它派生的账本。这里不重跑主持人 lint
+    # （那是 validate.py interview 的活），只核对"该有的在不在、几份文件对不对账"。
+    # 不重跑是刻意的：一份规矩只在一个脚本里实现，两处各写一遍必然漂移。
+    interview: Dict[str, Any] = {"enabled": meta.get("interview_mode") is True}
+    transcripts_dir = run_dir / "04_interviews" / "transcripts"
+    coverage = read_json(run_dir / "04_interviews" / "coverage.json", None)
+    if not interview["enabled"]:
+        # 两个开关是分开的：`run_survey --dialogue` 产出 transcript，`run_store init --dialogue`
+        # 才把 interview_mode 写进 run.json。漏了后者，对话模式的整套关卡（transcript 完整性、
+        # 哈希链、提纲指纹、引语溯源）会**整段静默跳过**——档案看着齐备，其实一项没查。
+        # 只在"对话的产物确实在"时报：升级前的老档案连 transcript 都没有，那没什么可跳过的。
+        has_dialogue_files = (
+            (transcripts_dir.is_dir() and any(transcripts_dir.glob("*.jsonl")))
+            or isinstance(coverage, dict))
+        manifest = read_json(run_dir / "04_interviews" / "manifest.json", None)
+        if has_dialogue_files and isinstance(manifest, dict) and manifest.get("dialogue"):
+            problems.append(
+                "04_interviews 里有对话产物（transcript / coverage），但 run.json 的 interview_mode "
+                "不是 true：哈希链、提纲指纹、引语溯源这些关卡会被整段跳过；"
+                "重跑 run_store.py init --dialogue --guide 01_brief/guide.json")
+    if interview["enabled"]:
+        tfiles = sorted(transcripts_dir.glob("*.jsonl")) if transcripts_dir.is_dir() else []
+        roster = sorted(load_personas(run_dir))
+        without = [pid for pid in roster
+                   if not any(t.name.startswith(f"{pid}__w") for t in tfiles)]
+        if not tfiles:
+            problems.append("interview_mode=true 但 04_interviews/transcripts 里没有对话记录")
+        if without:
+            problems.append(
+                f"{len(without)} 个人设没有 transcript（{'、'.join(without[:5])}）："
+                "对话模式下每个人设都必须有一场访谈")
+        if not isinstance(coverage, dict):
+            problems.append("04_interviews/coverage.json 缺失或不是对象；重跑 collect_interviews.py")
+        else:
+            chain = coverage.get("chain") or {}
+            if chain.get("ok") is not True:
+                problems.append(
+                    "coverage.chain.ok 不为 true：transcript 被改动过，或 collect 之后又追加了"
+                    "没封存的行；重跑 validate.py interview 看是哪一行断的")
+            if coverage.get("guide_given") is not True:
+                # 没有提纲的账本 = 空账：topic 一个都判不出来，"全覆盖"和"一个没问"
+                # 在文件里长得一模一样。这种账本不能算数。
+                problems.append(
+                    "coverage.json 不是对照提纲生成的（guide_given 不为 true）："
+                    "topic 覆盖与追问层数无从判断；重跑 collect_interviews.py --guide")
+            derived = coverage.get("derived_from") or []
+            absent = [rel for rel in derived if not (run_dir / "04_interviews" / rel).is_file()]
+            if not derived:
+                problems.append("coverage.derived_from 为空：账本没有说明它是从哪几份对话推出来的")
+            elif absent:
+                problems.append(
+                    f"coverage.derived_from 指向的对话不存在（{'、'.join(absent[:3])}）："
+                    "账本与档案不同步，重跑 collect_interviews.py")
+            totals = coverage.get("totals") or {}
+            if not totals.get("turns"):
+                problems.append("coverage.totals.turns 为 0：这场访谈一行对话都没有")
+            covered = totals.get("topics_covered")
+            if covered == 0 and totals.get("topics_total"):
+                problems.append(
+                    "没有 topic 达到 covered：访谈问了但没问出可用的内容，结论不能建立在它上面")
+            # 少数人设没达标不阻断（那是 coverage 的四态账本要披露的事），
+            # 但必须在这里露出来，否则"多数派 covered"会把个体缺口吃掉。
+            if totals.get("topics_with_gap"):
+                interview["topics_with_gap"] = totals["topics_with_gap"]
+            thin_pids = sorted({pid for t in (coverage.get("by_topic") or {}).values()
+                                for pid in (t.get("thin_personas") or [])})
+            if thin_pids:
+                interview["thin_personas"] = thin_pids
+        guide_rel = run_dir / "01_brief" / "guide.json"
+        want_guide = str(meta.get("guide_sha256") or "")
+        if guide_rel.is_file() and want_guide:
+            actual = f"sha256:{sha256_of(guide_rel)}"
+            if want_guide != actual:
+                problems.append(
+                    f"run.json 记的提纲哈希（{want_guide[:16]}…）与 01_brief/guide.json 实际"
+                    f"（{actual[:16]}…）不符：提纲在 init 之后被改过，这批访谈答的不是这份提纲")
+        # 引语溯源：报告里的「…」——p003 必须是某一条 respondent turn 的连续子串。
+        report_file = run_dir / "07_report" / "report.md"
+        quotes = parse_report_quotes(report_file.read_text(encoding="utf-8", errors="ignore")) \
+            if report_file.is_file() else []
+        said = respondent_texts(transcripts_dir) if tfiles else {}
+        checked = failed = short = 0
+        for quote, pid in quotes:
+            if pid not in said:
+                problems.append(f"报告引语署名为 {pid}，但档案里没有这个人的对话记录")
+                failed += 1
+                continue
+            verdict = check_quote(quote, said[pid])
+            if verdict == "ok":
+                checked += 1
+            elif verdict == "short":
+                short += 1
+            else:
+                failed += 1
+                problems.append(
+                    f"引语无法溯源到 {pid} 的任何一条回答：『{quote[:24]}…』"
+                    "——引语必须是某一条 respondent turn 的连续子串，跨轮拼接/润色都算编造")
+        interview["quotes"] = {"parsed": len(quotes), "ok": checked,
+                               "short": short, "failed": failed}
+        interview["transcripts"] = len(tfiles)
+        interview["personas_without"] = without
 
     scores_path = run_dir / "05_scores" / "scores.json"
     scores = read_json(scores_path, None)
@@ -1533,8 +1773,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     f"人设来源等级为 {persona_meta['grade']}，报告却写「{claim}」；"
                     "纯合成人设不能声称代表性，改成「这 N 个人设怎么看」")
 
-    optional_present = [label for label, rel in OPTIONAL if (run_dir / rel).exists()]
-    optional_missing = [label for label, rel in OPTIONAL if not (run_dir / rel).exists()]
+    # 对话模式专属的两项同时也写在 OPTIONAL 里（为了让 INDEX 能列出它们），
+    # 但在问卷档案里它们根本不该出现——否则每份旧档案的 optional_missing 都会
+    # 多报两条"缺提纲/缺账本"，把真正的缺失淹掉。
+    dialogue_only = {rel for _, rel in DIALOGUE_REQUIRED}
+    optional = [(label, rel) for label, rel in OPTIONAL
+                if meta.get("interview_mode") is True or rel not in dialogue_only]
+    optional_present = [label for label, rel in optional if (run_dir / rel).exists()]
+    optional_missing = [label for label, rel in optional if not (run_dir / rel).exists()]
 
     index_path = run_dir / "00_meta" / "INDEX.md"
     index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1569,6 +1815,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "optional_missing": optional_missing,
         "problems": problems,
         "qa_checks": qa_checks,
+        "interview": interview,
         "disclosure": disclosure,
         "personas_source": persona_meta,
         "index": str(index_path),
@@ -1612,6 +1859,11 @@ def main() -> int:
                              "study check refuses mixed anchor sets")
     p_init.add_argument("--brief", help="Copy an existing brief Markdown into 01_brief/")
     p_init.add_argument("--personas", help="Copy an existing persona CSV into 02_personas/")
+    p_init.add_argument("--dialogue", action="store_true",
+                        help="Dialogue mode: the archive must also carry guide.json, "
+                             "transcripts/ and coverage.json (verify enforces them)")
+    p_init.add_argument("--guide", help="01_brief/guide.json; its sha256 goes into run.json "
+                                        "so a study can prove every stimulus used one guide")
     p_init.set_defaults(func=cmd_init)
 
     p_analyze = sub.add_parser("analyze", help="Compute distribution/stability/segments")

@@ -8,7 +8,7 @@
 real web research per respondent, and Semantic Similarity Rating instead of asking the model for a number.
 
 [![CI](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml/badge.svg)](https://github.com/Render-ong/SR-Research/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-74%20passing-brightgreen)](#tests)
+[![tests](https://img.shields.io/badge/tests-139%20passing-brightgreen)](#tests)
 [![python](https://img.shields.io/badge/python-3.10%2B-blue)](#run-the-scripts-directly-cli)
 [![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 
@@ -64,9 +64,9 @@ deterministic:
 
 | Script | Responsibility |
 |---|---|
-| `validate.py` | The mechanical gate: plan self-check, criteria coverage, quota sanity, score comparability |
-| `run_survey.py` | Fan-out and isolation: one task file per persona; joint-group interviews; resume |
-| `collect_interviews.py` | The single merge point: per-question `qa`, whole-answer `response`, QA matrix CSV, audit |
+| `validate.py` | The mechanical gate: plan self-check, criteria coverage, quota sanity, score comparability, `interview` guide contract + interviewer lint |
+| `run_survey.py` | Fan-out and isolation: one task file per persona; joint-group interviews; resume; `--dialogue` host cards |
+| `collect_interviews.py` | The single merge point: per-question `qa`, whole-answer `response`, QA matrix CSV, audit; transcript sealing + `coverage.json` in dialogue mode |
 | `score_ssr.py` | Real SSR: embeddings → similarity → PMF, 8 built-in scales + custom anchors |
 | `run_store.py` | `init` / `analyze` (persona-cluster bootstrap, n_eff, wave shift, joint groups) / `verify` (archive integrity) / `study init|check` (one premise set across stimuli) |
 | `compare_stimuli.py` | Paired cluster bootstrap across stimuli: `P(rank1)`, `mdd`, three-state ranking gate |
@@ -106,6 +106,15 @@ HF_ENDPOINT=https://hf-mirror.com python -c "from sentence_transformers import S
 Default embedding model is `BAAI/bge-small-zh-v1.5`; cloud embeddings (SiliconFlow / Zhipu / DashScope) are
 supported — see [EMBEDDING_SETUP.md](skills/ssr-market-research/references/EMBEDDING_SETUP.md).
 
+### Two interview modes
+
+The default is a one-shot questionnaire: one task file per persona, `--replicates 2` independent re-answers.
+Pass `--dialogue` for a turn-by-turn interview instead — a host asks one question at a time, the respondent
+sees only that turn, and the transcript is sealed with a hash chain before it is collapsed into scores. It needs
+`01_brief/guide.json` plus `run_store.py init --dialogue`; see [SKILL.md §6e](skills/ssr-market-research/SKILL.md).
+In dialogue mode `--replicates` must be 1 (use `--wave` with separate run dirs for pre/post), and the seven
+answer modes include `refusing`, whose declined topics are recorded in `coverage.json` instead of being scored.
+
 ## Repository layout
 
 ```text
@@ -125,7 +134,7 @@ LICENSE                               PolyForm Noncommercial 1.0.0
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py" -v   # 64 tests, stdlib only
+python -m unittest discover -s tests -p "test_*.py" -v   # 139 tests, stdlib only
 python tests/validate_local.py                            # package structure, links, avatar, metadata
 ```
 
@@ -268,12 +277,15 @@ output/runs/<run_id>/
   01_brief/plan.json               研究计划契约（Agent 写，归档必填）
   01_brief/plan_check.json         计划自检报告（validate plan --report，归档必填）
   01_brief/questions.json          本次问题清单（归档必填）
+  01_brief/guide.json              访谈提纲：topic / 主问 / 追问方向 / 禁区 / 层数上限（对话模式必有）
   01_brief/quota.json              设计配额（可选）
   01_brief/joint_groups.json       联合访谈分组（可选，需要组内协商时）
   02_personas/personas.csv         人设库（复用即复现）
   03_research/research_pack.json   逐人 brief + 片段（可选）
-  04_interviews/tasks/*.md         一人一份子代理任务（J* 为联合访谈任务）
-  04_interviews/results/*.json     子代理原始输出
+  04_interviews/tasks/*.md         一人一份子代理任务（对话模式下是主持人任务卡）
+  04_interviews/results/*.json     子代理原始输出（对话模式不产生）
+  04_interviews/transcripts/*.jsonl 逐轮对话记录 <pid>__w<n>.jsonl（对话模式必有，封存时补哈希链）
+  04_interviews/coverage.json      探测账本：逐 topic 四态 + 拒答 + 逐文件链（对话模式必有）
   04_interviews/prompts.jsonl      每轮完整提示词（可选）
   04_interviews/responses.json     合并回答（response 供评分，qa 为逐题，归档必填）
   04_interviews/qa_matrix.csv      逐题问答矩阵（collect 生成，一题一行，Excel 可开）
@@ -296,7 +308,7 @@ output/runs/<run_id>/
 
 - 不让 AI 直接输出 1–5 分；分数必须来自语义相似度映射。
 - 每个量表至少 4 组锚定语句，每组正好 5 句、方向一致。
-- 每人至少 2 次独立回答；多轮不能只换措辞（`--strict-diversity` 拦截）。
+- 每人至少 2 次独立回答；多轮不能只换措辞（`--strict-diversity` 拦截）。**例外：对话模式 `--dialogue`** 是一人一场逐轮访谈，`--replicates` 会被拒；稳定性改由加人设或分波次（两个 run 目录）解决。
 - 一人一个子代理、一个全新上下文；禁止合并多人到同一对话。受控例外只有两个：联合访谈（`tasks/J*.md`，组内协商）与合流后的追问深挖（同一人设另起子代理、只进定性不进评分）。
 - 比较版本必须复用同一批人设 CSV、同一套问法、同一份资料、同一评分内核。
 - `fallback` 后端只能冒烟，不能进入结论；`--strict` 禁止静默降级。

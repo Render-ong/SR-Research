@@ -291,8 +291,8 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 ## 十二、对话式访谈层（v2）· 改造方案
 
-> 状态：**方案，未实施**（2026-12-07 第二次修订）。前三节把"数"做对了（区间、校准、披露）；
-> 本节要让"话"变真。v1 写在同一天早些时候，被 `AGENTS.md` 逐条审计后改掉了 12 处——
+> 状态：**P0 已实施**（2026-12-07 方案定稿同日落地，实施记录见 §12.9b）；**P1 的一半已实施**（第七态 `refusing` + `refusal_cap`，见 §12.9f / §12.9g，仅 `--dialogue` 生效）；P1 剩余两项（BFI-10 人格回溯、跨人设余弦矩阵）与 P2（Twin-2K-500 外部标尺）**未做**——余弦矩阵的阈值经 12 人真跑量过基线后判定暂不上线，见 §12.9g 末。
+> 前三节把"数"做对了（区间、校准、披露）；本节要让"话"变真。v1 写在同一天早些时候，被 `AGENTS.md` 逐条审计后改掉了 12 处——
 > 审计记录见 §12.0，读方案的人先看这张表，就知道哪些坑已经踩过。
 
 ### 12.0 v1 → v2：改了什么，为什么
@@ -422,6 +422,12 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 份额走 `plan.json.answers.modes`，与现在同一条路；**不新增 `cooperation.json`**。
 
+**已落地（2026-12-07，记录见 §12.9f）**，落地时比方案多做了三件事：
+
+1. **导入期自检 `check_mode_tables()`**：`ANSWER_MODES` / `DEFAULT_MODE_SHARES` / `MODE_HINTS` / `MODE_LABELS` 少一项时**直接抛 `ValueError`**。因为少一项的后果是静默的——`shares.get(m, 0)` 拿到 0，那个模式永远分到 0 人，不报错不告警，只是那一层负面能力一直空着。
+2. **`too_much_refusing` 警告**（`validate.py`，占比 > 20%）：拒答是"这个人不提供数据"，不是"数据难听"；占比过高时有效样本被吃掉一块，与敷衍同一类风险，而镜像的 `too_much_perfunctory` 早就有。
+3. **`REFUSAL_CAP` 不写进受访者的提示**：只写主持人任务卡与审计。实测把"最多推掉 2 个"告诉受访者，它每一轮都会附一句「本场拒答计数：1/2」——回答变成了对自己配合度的汇报。**凡是让受访者记账的指令都会污染回答**，这条对其它模式同样成立。
+
 ### 12.5 引语溯源（含短回答规则）
 
 `verify` 新增：报告里 `>「…」——p003` 的引语，去标点与空白后必须满足
@@ -468,6 +474,189 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 1. `AGENTS.md` 第六节的验收口径已改成"单轮 10–15 人；**对话模式按第十二节的验收口径**——12 人，每场覆盖全部 topic 且每 topic 至少一层追问"，并写明"只跑通 8 turn 不算"。
 2. `AGENTS.md` 的不可削减表已加一条说明：**「第几轮」这一格现在是空的**，档案里没有 turn 概念，`verify` 查不出"第几次被追问才说出这句话"；偏差表最后一行同时注明"这也是「第几轮」为空的原因"。规则不再 oversell。
+   ——**P0 落地后该说明已翻写**：不可削减表改为"这一格现在是通的（仅对话模式）"，偏差表对话行改为**已做**，并明确问卷模式的老档案 `probe_level` 为空、不追溯性补造。
+
+### 12.9b 实施记录（P0 · 2026-12-07）
+
+**没有新增脚本。** 按根规则 C 先试"加子命令"，够用：提纲契约与主持人 lint 归 `validate.py interview`，封存与派生归 `collect_interviews.py`（本来就是唯一合流点），引语扫描归 `run_store.py verify`（本来就是完整性校验）。七个脚本仍是七个。
+
+| 方案条目 | 落点 | 做成了什么 |
+|---|---|---|
+| §12.2 三个对象 | `templates/guide.json` + `run_store.py` `FOLDERS` / `DIALOGUE_REQUIRED` | `guide.json` 带 `_readme` 说明（qid 必须来自 `questions.json`、同 topic 内每个 qid 只用一次、追问不写进 `questions.json`、`questions_sha256` 取原字节、`max_turns: null` 表示推导）；`04_interviews/transcripts/` 与 `04_interviews/coverage.json` 只在 `interview_mode: true` 时进必需清单 |
+| §12.3 主持人 lint | `validate.py gate_interview()` | 提纲契约 7 条（topic 唯一 / `main_qids` 非空且可查 / 跨 topic 不得复用 qid / 全部 qid 覆盖 / `probe_depth_max` 非负整数 / `off_limits` 是字符串数组 / `questions_sha256` 对得上）+ 主持人行为 8 条（`speaker`/`kind` 枚举、`wave_mismatch`、`guide_drift`、`probe_level_mismatch`、`topic_mismatch`、`probe_overrun`、`leading_question`、`double_barreled`、`praise_token`、`echo_back`、`off_limit_probe`、`probe_skipped_on_long_answer`）。**全是字符串匹配、计数、枚举、前缀映射——没有一句判断"这句问得好不好"** |
+| §12.5 引语溯源 | `run_store.py` `parse_report_quotes()` / `check_quote()` | `>「…」——p003` 抽出来，去标点空白后必须是该人**某一句**的**连续子串**；下限 `min(20, ceil(0.6 × 该句净字数))`，低于下限只警告 `quote_short`。跨轮拼接被判 `not_found` 并**阻断** |
+| §12.6 迁移 | `collect_interviews.py` `write_qa_matrix()` + `run_store.py verify` | `qa_matrix.csv` 加第 10 列 `probe_level`；行数改为"≥ 题数"；每行 `qid` 反查 `questions.json`，查不到即阻断 |
+| `guide_sha256` 进 `STUDY_CONTRACT` | `run_store.py` `STUDY_CONTRACT` / `cmd_init --guide` | `init` 时把 `sha256:` 写进 `run.json`，`study check` 跨 run 比对；另加一条阻断：对话模式与问卷模式不能进同一个 study（回答形态不同） |
+| §12.7 预算 | `run_survey.py` `dialogue_budget()` | `max_turns = n_main + Σ min(topic.probe_depth_max, --max-probes)`，**不写死 12**；`--max-probes` 默认 10；`turns > 1` 时 `estimate_tokens` 按每场逐轮加输入 |
+| §12.4 第七态 | `run_survey.py` `ANSWER_MODES` / `assign_answer_modes`，`collect_interviews.py` `REFUSAL_CAP` 计数 | **已做**，见 §12.9f；**只在 `--dialogue` 生效**——问卷/联合访谈没有 `refused` 通道，份额并回 `deliberate`（§12.9g） |
+
+**两处偏离方案，均已登记进 `AGENTS.md` 偏差表：**
+
+1. **哈希链 `prev` 不在主持人写的时侯加，改在 collect 封存时加。** 方案原文要求"主持人每行自己写 `prev`"，但 **LLM 算不出 sha256**，照写必然整链崩（实验：手写 `prev` 的文件 `chain_broken` 100% 命中）。改为 `seal_transcript()` 在 `collect_interviews.py` 里读文件、逐行补 `prev`、原地重写，三态 `sealed / already_sealed / broken`；主持人任务卡明令"**不要写 `prev`**"。
+   **代价写在明处**：`prev` 是封存那刻算的，不是写下那刻算的。封存**之后**改一行仍会被抓（`chain_broken` + `status: invalid`），但"封存之前就已经被人改过"这件事，这套机制查不出来。
+
+2. **双管问题只数问号，不数疑问词。** 方案原文按"疑问词表 + 问号"计数。实测**每句正常中文提问都带 `什么/哪/怎么`**，按词表计数 3/3 全误报，于是收窄为只数 `？`/`?`：两句以上问号才算 `double_barreled`（且只警告不阻断）。"一句里塞两个诉求但只有一个问号"查不出来——那是语义判断，留给不写进脚本的人审。
+
+**P0 验收的实测结果：**
+
+| 验收项 | 结果 |
+|---|---|
+| 每场覆盖全部 topic 且每 topic ≥1 层追问 | **过**：真实 2 场 × 24 轮问答（48 turn），6/6 topic `covered`、每 topic `probe_level_reached = 1`；`totals` = `turns 48 / exchanges 24 / probes 12` |
+| lint 拦下一句诱导提问 | 过：`leading_question` 对「是不是/对不对/你也觉得/难道不…吗」命中即阻断 |
+| 伪造一句引语 `verify --strict` 必须拦 | 过：在真实档案上追加一句编造引语 → `rc 2`，「引语无法溯源到 p001 的任何一条回答」 |
+| 删一行 transcript，哈希链必须报 | 过：真实档案删第 7 行 → `validate.py interview` `rc 2`（`chain_broken` 3 + `turn_not_monotonic` 1）、`collect` `rc 2` |
+| 同一 `personas.csv` 两次分配模式一致 | 过：两次 `run_survey --dialogue` 的 `(id, answer_mode, wave, transcript)` 逐项相同 |
+
+测试从 107 条增至 **121 条**（`DialogueInterviewTests` 14 条，覆盖端到端验证、伪造引语、跨轮拼接、删行、提纲改动、缺 transcript、老档案不追溯、未覆盖 qid、qid 跨 topic 复用、过期哈希、超层 + 禁区追问、`--dialogue --replicates 2` 被拒、**二次 collect 幂等**、**未封存只警告**）。
+
+### 12.9c 端到端冒烟记录（2026-12-07，真跑而非构造）
+
+档案：`.tmpcheck/smoke/`（gitignored）。2 个人设（p001 算账型 / p002 口碑型）× 6 topic × （主问 + 1 层追问）= 24 轮问答。**受访者是真的子代理**：每一轮都是全新子代理、只拿到「人设 + 材料 + 主持人那一句」，看不见提纲、看不见别的问题、看不见别人的回答。主持人由我做，按任务卡的 `ask_id` 规则落 transcript，不写 `prev`。
+
+| 步骤 | 命令 | 结果 |
+|---|---|---|
+| 提纲契约 | `validate.py interview` | 缺 transcript 前只报 `transcript_missing` + `topic_unasked`，属预期 |
+| plan 四问 | `validate.py plan --strict` | `ok`，4 条警告（2 人低于 `min_n=5`、population 未写身份词） |
+| 建档 | `run_store.py init --dialogue --guide` | `ok`，`guide_sha256` 入 `run.json` |
+| 主持人任务卡 | `run_survey.py --dialogue` | `ok`，`max_turns` 推导为 12 轮 = 24 行 |
+| 主持人 lint | `validate.py interview --strict` | `rc 0`；`n_turns 24 / n_asks 12 / n_probes 6`，6/6 `covered` |
+| 合流封存 | `collect_interviews.py --strict` | `rc 0`；`seal` 两份都 `sealed`，`chain.ok true` |
+| 完整性 | `run_store.py verify --strict --allow-fallback` | `status ok`，`quotes parsed 1 / ok 1`（引语是 p001 第 1 轮原话的连续子串） |
+
+**真跑跑出两个测试没覆盖到的缺陷，都已修：**
+
+1. **未封存的 transcript 被 lint 判死。** `validate.py` 的链检查逐行比 `prev`，而主持人按任务卡**不写** `prev`，于是刚写完的对话一 lint 就报 23 条 `chain_broken`。修法是把链分成两态：全无 `prev` = **未封存**，只记一条 `transcript_unsealed` 警告（链还不存在，查不了篡改是事实，不是错误）；部分有部分没有 = 封存后被改过，仍阻断。这条不改，等于要求"主持人手写 sha256"，那条路本来就走不通。
+2. **二次 `collect` 把已封存的档案判成 `broken`。** `with_prev = sum(1 for row if str(row.get("prev") or ""))` 按**真值**数，而链首行的 `prev` 本来就是空串，于是"1 行缺 prev，其余有"→ `broken`。结果是**同一份档案只能 collect 一次**，重跑必须先删档案，断点续跑直接废掉。修法是看**键在不在**（`"prev" in row`），`validate.py` 同一处也照改。
+
+顺带统一了一处口径歧义：**`turns` 数行、`exchanges` 数轮**。预算 `max_turns` 按"轮问答"算（6 主问 + 6 次追问 = 12），而 `coverage.totals.turns` 数的是行（24）。两个数差一倍，只报一个会让 12 轮的合规访谈看起来像超支一倍。现在 `coverage.totals` 两个都报，`validate.py` 的 `n_asks` 与 `n_turns` 同义对齐，任务卡里也写明"一轮问答 = 2 行，整场最多 24 行"。
+
+**这次冒烟没证明的：** 12 人规模下的主持人行为是否退化（2 人与 12 人的差别在于"会不会第 9 个人开始偷懒压缩追问"，这只能靠真跑 12 人看）；`refusing` 第七态与真实嵌入评分（冒烟用 `--allow-fallback` 跳过）——这两项当时属 P1/未做，后来分别补在 §12.9f 与 §12.9g。
+
+### 12.9d 提交前审计（2026-12-07 晚，逐行读 diff + 探针复现）
+
+测试全绿不等于没洞。这一轮把 2070 行新增逐处读过一遍，又用探针在真实档案上复现，找出 6 个真实缺陷——**全部是测试没覆盖到的路径**：
+
+| # | 缺陷 | 后果 | 修法 |
+|---|---|---|---|
+| 1 | `--replicates` 默认值改为 `None` 后，`--joint-groups` 分支仍写 `range(1, args.replicates + 1)` | **`TypeError` 直接崩**：联合组功能等于废掉（实测复现） | 改用已算好的 `replicates` |
+| 2 | 封存后主持人接着往下写，`with_prev < len(rows)` 一律判 `broken` | 中途跑一次 `collect` 就把整场访谈判死，且**补不回来**（重跑只会把改动当新事实再封一次）| 新增"续写"态：前缀自洽 + 尾部无 `prev` → 只给尾部补链，已封存字节不动。`validate.py` 同步为 `transcript_unsealed_tail` 警告（两个脚本对同一份文件不能有两种结论） |
+| 3 | `_seal_line` 按白名单挑字段 | 主持人多写的 `note`/`ts` **在封存时被静默抹掉**——封存本该是加锁，不是改记录 | 除 `prev` 外保留所有键 |
+| 4 | `coverage.personas.*.wave` 取的是 `key[1]`（= `replicate`，对话模式恒为 1） | 第 2 波的前后测**记成第 1 波**，两波数据分不开 | 从骨架的 `wave` 取；字数门槛也在派生时一并存下，不再二次查表 |
+| 5 | 没给 `--guide` 时 `topics_total` 按提纲数 = 0，而 `by_topic` 已从行里长出 topic；`verify` 的 `covered == 0 and topics_total` 因此恒假 | **空账通过校验**："全覆盖"与"一个没问"在文件里长得一样 | 账本记 `guide_given`，`verify` 直接阻断；`collect` 会从档案结构自动找提纲，找不到才告警 |
+| 6 | `probe_skipped_on_long_answer` 把"访谈结束"当成"换题"（`nxt is None` 也报），`guide_qid_dup` 的提示打印的是序号而非 topic | 每场访谈末轮必有一条假警告；错误信息读不懂 | 只在真的换题时报；`qid_owner` 存 topic id |
+
+顺带修了两处会让审计读错的地方：对话模式下 `too_short` 拿"整场拼接"比"单次下限"**永远过关**（假保单，改为跳过并在 audit 写明"逐题看 coverage"）；问卷档案的 `optional_missing` 不再列出只有对话模式才该有的两项。
+
+测试 **121 → 127 条**：新增 6 条正好对应上面 6 个缺陷（续写后重新封存且篡改仍被抓、封存保留额外字段、第 2 波记为 2、忘带 `--guide` 仍能找到提纲、末轮不算漏追问、联合组不带 `--replicates` 不崩）。
+
+**仍然没证明的**：12 人规模、真实嵌入评分、`refusing` 第七态——与 §12.9c 相同，本次审计只证明"已写的路径没走偏"，不证明"没写的路径没问题"（前两项后来在 §12.9e–§12.9g 补做）。
+
+### 12.9e 12 人真跑 + 两条对抗验收（2026-12-07 夜）
+
+档案：`.tmpcheck/run12/`（gitignored）。**12 个人设** × 6 topic × （主问 + 1 层追问）= **144 轮问答 = 288 行**，每份 transcript 24 行、`turn` 单调 1..24。
+
+12 个人设给了互不相同、彼此冲突的具体处境：临主路一楼（7 人）/ 靠小区出入口（5 人）；六个原型各 2 人——想换但被二房东和物业卡住的租客、两套空置房每月亏 4500 的房东、按墙厚算过料的装修公司绘图员、因噪音血压升高的退休护士、父母出钱的外卖骑手、被补贴流程绕死的退休职工、怕丢客人的美容店主、以及一个 3 秒说完的赶时间者。**人设深度是天花板**，12 个同壳人设只能测出提示词。
+
+| 步骤 | 命令 | 结果 |
+|---|---|---|
+| 主持人 lint | `validate.py interview --strict` | `rc 2`；`turns 288 / asks 144 / probes 72 / transcripts 12`；`topics_asked 6`、`topics_reached 6`、`topics_refused 0`；**1 条 `leading_question`（故意留的真阳性，见下）** |
+| 合流封存 | `collect_interviews.py --strict` | `rc 0`；12 份全 `sealed`、`chain.ok true`、`guide_given true`；audit `ok` |
+| 账本 | `coverage.json` | `topics_covered 6`、`topics_with_gap 6`、`thin_personas ["p002"]`、每 topic `persona_status {covered:11, thin:1}` |
+| 完整性 | `run_store.py verify --strict --allow-fallback` | 04 段通过（`topics_with_gap 6`、`thin_personas ["p002"]` 如实挂出，不再误判"没问出可用内容"）；阻断项只剩本归档没跑到 05/06/07 与 disclosure |
+| **对抗一：伪造引语** | 在副本里写一句谁都没说过的话署名 p003 → `verify --strict` | **`rc 2` 拦住**：`quotes {parsed 1, ok 0, failed 1}` +「引语无法溯源到 p003 的任何一条回答」 |
+| **对抗二：删一行** | 副本里删 p005 第 10 行 → `validate` / `collect` | **`chain_broken 1` + `turn_not_monotonic 1`**；`coverage.chain.ok false`；audit `status invalid`，定位到「p005__w1.jsonl: 第 10 行 prev 与上一行实际哈希不符」 |
+
+**真跑跑出三个测试没覆盖到的缺陷，都已修：**
+
+1. **跨人设折算取"最差"，等于让一个人否决整批。** `build_coverage` 先按人设算每题四态是对的，但折成 topic 时取 `max(rank)`——12 人里只要有 1 个短答，6 个 topic 全判 `thin`，接着撞上 `verify` 的「`topics_covered == 0` 就阻断」，一场 11/12 答得饱满的访谈被判成"没问出可用内容"。修法：**先在人设内把多题折成一个 topic 判定**（题级好坏不能互相抵消），**再跨人设取多数、平票取更差**。同时补三个纯计数字段，让少数派缺口不被多数派吃掉：`persona_status`（几比几）、`thin_personas`（是谁）、`totals.topics_with_gap`（几个 topic 有人没达标，`verify` 直接挂出来但不阻断）。
+2. **`topics_covered` 同名不同义。** `validate.py` 的判据是 `asked and not refused`（问到了），`coverage.json` 的是四态（答够了）。同一份归档前者报 6、后者报 0，看着像脚本打架，其实在量两件事。改名为 `topics_reached`。
+3. **`thin_personas` 记的是 transcript 主名 `p002__w1`。** 读者是"这个人"，下游按 pid 过滤会全部落空。改为从骨架取 `persona_id`。
+
+**这次真跑暴露的、但没改代码的两件事：**
+
+- **`thin` 是字数代理，不是质量判断。** p002 被分配到 `perfunctory`，门槛 120 字，实测每题 72–114 字——差 6 个字就判薄。但读它的话：「大概五点多到七点多吧，那阵最难受」「本来想的就是六百到九百一平，超过九百我就有点犹豫」「最不放心的是拆旧和安装包不包含进去」——时间窗、价格带、计价口径全是具体的。**短不等于敷衍。** 所以：不因为一个反例去调门槛（那是指标迁就数据），但也不许拿 `thin` 当"回答没用"的同义词。
+- **字数门槛是按"被分配的模式"取的，而模式只是一句指令。** p002 被指派 `perfunctory` 却答得很配合，门槛按 120 而非 300 算，判定就此偏离实际行为。要改就得改 `run_survey.py` 的门槛取值口径，会动到所有历史归档的账本结论，不在本轮。
+
+**故意留下的一句诱导提问。** p009 那场「老李家要是这一年真出了毛病，你**是不是**就不换了？」是我写的，被 `leading_question` 拦下，**没有改**：它是 P0 验收「lint 拦下一句诱导提问」在真数据上的证据，p009 的回应「那倒不至于不换」就是被诱导后的反驳。代价是这份归档 `--strict` 永远 `blocked`——真实生产里该做的是**重问那个 turn**，而封存后的 transcript 不可改（改了就是篡改，哈希链会报），只能整场重跑。这条留作"阻断路径确实会阻断"的活样本。
+
+**这次真跑没证明的**：真实 SSR 评分（`--allow-fallback`）、`refusing` 第七态（当时 P1 未做，见 §12.9f；真 SSR 见 §12.9g）、一个 run 容纳多波（§12.11 第 5 条），以及"12 人规模下主持人是否退化"——后者只得到弱证据：11 人仍逐题追问、无模板化痕迹，但 p011 在第 12 轮后开始跳出角色写「（说明：本轮只作为受访者作答，未改动任何文件）」，p009 在第 13 轮后加了「【我这样说对吗？】」。**约 12 轮之后受访者开始配合这个"访谈任务"本身**，见 §12.11 第 1 条。
+
+### 12.9f 第七态 `refusing` + `refusal_cap`（2026-12-07 夜，P1 的一半）
+
+**分配层（真跑）**：同一份 brief / guide / plan，只换 `personas.csv` 行数跑两次 ——
+
+| n | 分配结果 | `refusing` |
+|---|---|---|
+| 6 | `deliberate 2 / affective 1 / herd 1 / perfunctory 1 / refusing 1`（七种装不下六个，`constrained` 没有）| **1 人（p002）** |
+| 12 | `deliberate 6 / 其余六种各 1` | **1 人（p002）** |
+
+同一个 pid 两次都是 `refusing`（哈希定序，与行序无关）。任务卡里两处都在：主持人段的「整场最多拒 2 个 topic」、受访者段的拒答口吻。
+
+**数据层（真跑）**：1 人设（58 岁戒备型房东）× 4 topic，其中 3 个敏感（收入明细 / 家庭分歧 / 被坑经历）、1 个中性（现在的窗哪里难受）。受访者由子代理扮演并逐轮续接，**真的拒了 2 个、答了 2 个**（8 行）。
+
+| 检查 | 结果 |
+|---|---|
+| `coverage.by_topic` | `T1 refused`（`refusal_turns [2]`）、`T2 refused`（`[4]`）、`T3/T4 thin`；`totals.refusals 2` |
+| `qa_matrix.csv` | **只有 2 行**（q3、q4）——拒答题不进"未答"，拒答不是缺失 |
+| `audit.coverage.refusal_topics` | `{"p001": 2}`：正好卡在上限，**不告警** |
+| 对抗副本（把 q3 也标拒 → 3 个 topic） | `refusal_over_cap {"p001": 3}` + 警告「1 个人设拒答超过上限 2 个 topic（p001 拒了 3 个）：拒答要留，但不能一个人把整场推光」 |
+| `validate.py plan`（`refusing: 1.0`） | `too_much_refusing` 命中 |
+
+**真跑抓到的两个问题，都改了：**
+
+1. **可数的配额会污染回答。** 第一版把「整场最多推掉 2 个话题」写进了受访者的倾向提示。结果它每一轮都在正文后附一段「本场拒答计数：1/2 ……给主持人的线索：……」，第 3 轮明明在回答也要声明「配额已用完，本题未再拒答」。**让受访者记账，它就会把回答写成对自己的汇报。** 改成受访者只说"只有个别话题会这样"，数字只留在主持人卡与审计里。那 4 轮原话**原样留在档案里**，它就是这条结论的证据。
+2. **单人档案的告警文案出错**：`n_personas=1` 时算出"只有 p001 一个人薄，其余 0 人达标"。改成"没有第二个人可对照"。
+
+**没证明的**：多人混合下 `refusing` 与其他模式的交互（一个人既拒答又敷衍时四态怎么折）；`refusal_cap` 只能在访谈后由审计看见，脚本**拦不住**正在进行的访谈；BFI-10 人格回溯与跨人设余弦矩阵（P1 的另两项）没做。
+
+**兼容性（会改变既有行为，必须知道）：**
+
+1. **保底会覆盖 `plan.json` 里 `refusing: 0` 的写法——仅限对话模式。** 旧计划只写了六种倾向，`refusing` 缺失 → 归一化后是 0 → 但 `n ≥ 4` 且 `--dialogue` 时保底仍会塞进 1 个拒答人，从分得最多的那个模式借。这是有意的（6 人一场否则永远测不到拒答），但它意味着**同一份旧 plan.json 现在会分出一个不同的人**。问卷模式不会再塞拒答人（见 §12.9g）。
+2. **`4 ≤ n < 7` 的旧档案重跑会得到不同的模式分配。** 归档里的 `responses.json[].answer_mode` 不受影响（已经写死了），但拿旧脚本结果去对新脚本结果做"同输入同输出"比对会不一致。改动只发生在保底真正借人的那几个人身上；`n ≥ 7` 且份额齐全时与旧行为一致（旧默认 `perfunctory 0.05` → 新 `0.04`，个别 n 的取整会差一个人）。
+
+### 12.9g 第七态的两个泄漏（2026-12-07 夜，代码审查后修掉）
+
+§12.9f 的真跑证明了"拒答能被记进账本"，但只在**对话模式、6~12 人**这一个满足条件的格子里证明过。换两个参数就漏：
+
+| 缺陷 | 现场 | 根因 | 修法 |
+|---|---|---|---|
+| **第七态外溢到问卷模式** | 12 人同一份 plan 不带 `--dialogue` 跑：`answer_modes` 仍分到 `refusing 1`，`p002.md` 里出现「碰到就直说『这个我不想细说，换个话题』」 | `MODE_HINTS["refusing"]` 由 `style_block()` 无条件注入；而问卷模式**没有 `refused` 通道**（`collect_interviews.py` 只在 `derive_from_transcript` 里读 `refused`）。那句拒答会被当成普通短答写进 `response`，再被 `score_ssr` 当成真实态度，账本里一个字都查不到 | `assign_answer_modes(..., allow_refusing=bool(args.dialogue))`：非对话模式把拒答份额并回 `deliberate`，不派保底，输出里报 `refusing_downgraded: true` + 一句解释。**不静默改写成 `perfunctory`**——那是另一种谎 |
+| **n=4 时 `deliberate` 被保底抽空** | 真实 CLI 4/5/6 人：`n=4` 得到 `affective 1 / herd 1 / perfunctory 1 / refusing 1`，基线 0 人 | 保底借人平票时按 `ANSWER_MODES` 顺序取，`deliberate` 恒在第 0 位；而 n=4 要保两次底 | 平票改取**份额最小**的（`(alloc, -norm, -index)`）。n=4 现在是 `deliberate / affective / perfunctory / refusing`，n≥5 分配不变 |
+
+同一个函数里还补了入口校验：`answers.modes` 出现未知键（`refuse` 而不是 `refusing`）、负值或 >1 直接 `SystemExit`。负值原本会被 `sum(v > 0)` 漏掉，实测 `{"deliberate":0.5,"refusing":-0.5}` 出来是"全员认真算账"，不报错。
+
+**顺带补的一条**：对话模式的任务卡现在带一行 `> 提纲指纹 sha256:…`。`run_survey` 的续跑判据只是"transcript 在不在"，所以提纲改过之后旧卡会被静默沿用——卡里问的是旧题，账本按新提纲核算，两边对不上而没有任何一处报错。现在只要有 transcript 而卡上的指纹对不上，就报 `task_stale: [pid…]`；**不自动覆盖**（会打断进行中的访谈）。
+
+**再顺带一条（同类的静默跳过）**：开对话模式要动**两个**开关——`run_survey --dialogue` 产出 transcript，`run_store init --dialogue` 才把 `interview_mode` 写进 `run.json`。只做了前者，`verify` 会把哈希链 / 提纲指纹 / 引语溯源**整段跳过**，而档案看起来齐备。现在 `verify` 会交叉核对：`04_interviews` 里已有 transcript 或 `coverage.json`、`manifest.json` 又写着 `dialogue`，而 `run.json.interview_mode` 不是 true → 直接报问题。只在"对话产物确实在"时触发——升级前的老档案连 transcript 都没有，没有可跳过的东西，所以不会被追溯判死（`test_archive_without_interview_mode_is_not_retro_failed` 仍然绿）。
+
+**这次没修的**：`refusal_cap` 仍然只能在事后由审计看见（它本质上是提示词约束，脚本拦不住正在进行的访谈）；`thin` 仍是字数代理。
+
+**顺带补做的两条验证（同一次审查）**：
+
+1. **真实 SSR 评分链路第一次在对话数据上跑通**。此前所有烟测都用 `--allow-fallback`（词典近似，`is_true_ssr: false`）。这次把 `requirements.txt` 里的 `semantic-similarity-rating`（`--no-deps` 装，另补 `beartype`）装进环境，模型 `BAAI/bge-small-zh-v1.5` 命中本地缓存，`--backend local` 直接出真值：
+
+   | 步骤 | 结果 |
+   |---|---|
+   | `score_ssr --backend local` | `is_true_ssr: true`、`n_reference_sets: 6`、`n_responses: 12`、`mean 2.4275` |
+   | `run_store analyze` | `ci95 [2.3565, 2.499]`、`n_eff 12.0`、`deff 1.0`、`mdd 0.1028`、`ρ 0.7（assumed）` |
+
+   **仍未校准**：没有真人基准，`ρ` 是假设值，`mdd` 随 `ρ` 变。这条只证明"transcript → response → 真 SSR → 区间"这条链能走通，**不证明分数可信**。
+
+2. **跨人设同质度的基线，是量出来的，不是拍的**。12 份真实回答两两余弦：`mean 0.791 / max 0.883 / min 0.646`；把 12 份换成同一段文本做对照得 `1.000`。也就是说，**若按方案 §12.4 的「平均 >0.85 报警」上线，这批正常数据里有 5/66 对会落在 0.85 以上**——阈值没校准，装上去就是一台误报机器。所以跨人设余弦矩阵**暂不做**：先有这个基线，再谈阈值（真实待检的失败形态是"12 个人一个腔调"，那种样本的余弦应该接近对照组的 1.0，与 0.79 的正常簇有明显间隔，但间隔多大要再攒几批数据）。
+
+### 12.9h 提交前复查（2026-12-07 夜）
+
+**验收**：`unittest discover` 139 条全绿（1 条因本机没装本地 embedding 模型跳过）、`tests/validate_local.py` `LOCAL VALIDATION OK`。12 人真实档案重跑一遍：`validate.py interview` 0 error / 0 warning；`collect_interviews.py` 二次幂等（`already_sealed 12`、`chain.ok true`、`turns 288 / exchanges 144 / probes 72`、`topics_covered 6`）；`verify` 的 `interview` 段如实挂出 `topics_with_gap 6`、`thin_personas ["p002"]`，没有新增阻断项。
+
+**代码修了 3 处（都不是新功能）**：
+
+1. 封存用 `write_text` 在 Windows 会把 `\n` 翻成 `\r\n`：链按行内容算，读时通用换行归一，所以不会断；但文件级 sha256 会随平台变，同一份档案在 Windows 封存、Linux 校验就是两个指纹。加 `newline="\n"` 固定证据字节。
+2. `build_coverage` 里 `per_qid_main` 只写不读，删掉。
+3. 主持人卡「不少于 120 字（敷衍型人设按其三分之一，骨架里已算好）」把**已经折过**的下限写成一条还能再除一次的规则，主持人会读成 40 字。改成按 `mode` 说清「这已经是三分之一下限，不要再除」。
+
+**文档修了 5 处不一致**：`SKILL.md` §6e 表格仍写「六态」，且误称「提纲 = 主持人 + 全部受访者共用同一份」（受访者看见提纲就等于背台词，与同节正文、任务卡、受访者模板直接冲突）；Agent MD 与 `MARKETPLACE_DEPLOYMENT.md` 仍写「六种回答方式」；§12 状态行仍说 P1 全未做（第七态已在 §12.9f/§12.9g 落地）；README 的 64 tests / 74 badge 与目录树缺 `guide.json`、`transcripts/`、`coverage.json`；「每人至少 2 次独立回答」没写 `--dialogue` 的例外。历史小节里「当时未做/没证明」的表述统一加上了指向 §12.9f/§12.9g 的注记，避免被读成当前状态。
+
+**测试套件没覆盖、这轮用探针逐项复核过的 4 个行为**：`too_much_refusing`（占比 21% 命中）、问卷模式 `refusing_downgraded: true` 且份额并回 `deliberate`、陈旧任务卡 `task_stale: ["p001"]` + 说明文字、单人拒 3 个 topic 时 `refusal_over_cap {"p001": 3}` 且告警。这四项此前只在 gitignored 的一次性脚本里验过，不在 139 条测试里——**仍是已知的覆盖缺口**，但行为经真跑复现。
 
 ### 12.10 明确不做
 
@@ -479,10 +668,12 @@ P0 是修错，P1 是补层，P2 是补规矩。**先修错，再补层——因
 
 ### 12.11 风险
 
-1. **逐 turn 会让受访者越来越"在配合访谈"**（像在考试）。用 `refusing` / `perfunctory` 配额与长度预算硬压，不靠提示词。
+1. **逐 turn 会让受访者越来越"在配合访谈"**（像在考试）。用 `refusing` / `perfunctory` 配额与长度预算硬压，不靠提示词。**12 人真跑已观察到**：p011 在第 12 轮后跳出角色写「（说明：本轮只作为受访者作答，未改动任何文件。）」，p009 在第 13 轮后加「【我这样说对吗？】」。两句都原样留在档案里——改写就是伪造。轮数越长越容易发生，所以 `probe_depth_max` 不只是预算，也是防漂移上限。
 2. **人设深度是天花板**：没有 `02_personas/src/<pid>.md`，做完 P0/P1 也只得到"更会说话的问卷"。
 3. **引语溯源只防编造与拼接，防不了挑最极端的一句**；选摘偏差仍需抽检。
 4. **哈希链挡不住"从一开始就编"**：它只保证档内一致，不保证内容为真——真不真由人设等级与披露承担。
+5. **一个 run 只放一波**：`--wave` 只改 transcript 名字与行内波次，`responses.json` / `coverage.json` / `qa_matrix.csv` 都是一个 run 一份。在同一个 run 里跑第二波会覆盖第一波的骨架与账本，而第一波的 transcript 还留着——档案看起来齐备，实际没进评分。这条已经写进 `SKILL.md` §6e；真正的修法（一个 run 容纳多波）会牵动 `responses.json` 的主键与评分口径，不在本轮范围。
+6. **"追问"能不能成立，取决于受访者的会话有没有延续。** 每轮新开子代理，受访者就不记得上一轮说过什么，那层追问只是"另一个人重新编一个答案"，`probe_level` 记成 1 了也白记。12 人真跑靠续接同一会话才得到真追问（p001 因此能分清「整块晃」和「缝里抖」，p004 能指出缝的具体位置）。**这是任务卡没说、脚本查不到、但决定数据真假的一条**；已补进 `SKILL.md` §6e 与任务卡（`resume` 用同一个 agent）。脚本无法验证它——`transcript` 只能证明两句话前后相邻，不能证明后一句记得前一句。
 
 ### 12.12 一句话
 

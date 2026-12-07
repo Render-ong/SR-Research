@@ -14,6 +14,7 @@ agent's job, so there is nothing else to test here.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -43,6 +44,22 @@ def run(script: Path, *args: str) -> subprocess.CompletedProcess:
         [sys.executable, str(script), *args],
         capture_output=True, text=True, encoding="utf-8",
     )
+
+
+def load_script_module(name: str, path: Path):
+    """Import a pipeline script as a module (for unit-level checks on pure functions).
+
+    The rest of this file drives scripts through subprocess on purpose: that is
+    what the agent actually runs. A few pure derivation functions (coverage
+    folding) are worth testing directly, because reaching them through a full
+    archive costs a dozen files and still cannot vary one persona's length.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def write_questions(path: Path, questions: list[str] | None = None) -> Path:
@@ -310,6 +327,120 @@ class SurveyTests(unittest.TestCase):
                        "--out", str(tmp_path / "responses.json"))
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("duplicate ids", proc.stderr)
+
+
+class AnswerModeTests(unittest.TestCase):
+    """第七态 `refusing`、保底分配，以及三处枚举的一致性。
+
+    这几条都不是"跑一次看看"能发现的：表里少一项只会让那个模式**静默分到 0 人**
+    （`shares.get(m, 0)` 拿到 0，不报错），份额写成 0.99 也只表现为比例略偏。
+    所以断言放在这里，而不是等人去数分配结果。
+    """
+
+    @staticmethod
+    def _mod(name: str, script: Path):
+        return load_script_module(name, script)
+
+    def test_three_scripts_share_one_mode_enumeration(self) -> None:
+        survey = self._mod("run_survey_modes", SURVEY_SCRIPT)
+        validate = self._mod("validate_modes", VALIDATE_SCRIPT)
+        collect = self._mod("collect_modes", COLLECT_SCRIPT)
+
+        modes = set(survey.ANSWER_MODES)
+        self.assertIn("refusing", modes)
+        self.assertEqual(modes, set(survey.DEFAULT_MODE_SHARES))
+        self.assertEqual(modes, set(survey.MODE_HINTS))
+        self.assertEqual(modes, set(survey.MODE_LABELS))
+        self.assertAlmostEqual(sum(survey.DEFAULT_MODE_SHARES.values()), 1.0, places=9)
+
+        # 三份拷贝：plan.json 在一处合法、在另一处被静默丢弃，是这条最贵的失败方式。
+        self.assertEqual(set(validate.ANSWER_MODES), modes)
+        self.assertEqual(collect.MODE_LABELS, survey.MODE_LABELS)
+        self.assertEqual(collect.REFUSAL_CAP, survey.REFUSAL_CAP)
+
+    def test_missing_share_key_fails_loudly_instead_of_allocating_zero(self) -> None:
+        survey = self._mod("run_survey_missing_key", SURVEY_SCRIPT)
+        saved = dict(survey.DEFAULT_MODE_SHARES)
+        try:
+            survey.DEFAULT_MODE_SHARES.pop("refusing")
+            with self.assertRaises(ValueError):
+                survey.check_mode_tables()
+        finally:
+            survey.DEFAULT_MODE_SHARES.clear()
+            survey.DEFAULT_MODE_SHARES.update(saved)
+            survey.check_mode_tables()  # 复原后必须又通过
+
+    def test_small_samples_still_get_the_two_negative_modes(self) -> None:
+        """4–6 人时七种模式装不下，但 refusing 与 perfunctory 必须各留一个。"""
+        survey = self._mod("run_survey_small_n", SURVEY_SCRIPT)
+        for n in (4, 5, 6):
+            pids = [f"p{i:03d}" for i in range(1, n + 1)]
+            got = survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES)
+            self.assertEqual(len(got), n)
+            counts: dict[str, int] = {}
+            for mode in got.values():
+                counts[mode] = counts.get(mode, 0) + 1
+            self.assertGreaterEqual(counts.get("refusing", 0), 1, f"n={n} 没有拒答的人")
+            self.assertGreaterEqual(counts.get("perfunctory", 0), 1, f"n={n} 没有敷衍的人")
+
+    def test_every_mode_appears_from_seven_personas_up(self) -> None:
+        survey = self._mod("run_survey_floor", SURVEY_SCRIPT)
+        for n in (7, 8, 9, 12, 30):
+            pids = [f"p{i:03d}" for i in range(1, n + 1)]
+            got = survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES)
+            self.assertEqual(set(got.values()), set(survey.ANSWER_MODES), f"n={n} 有模式缺席")
+
+    def test_assignment_ignores_the_order_of_the_csv(self) -> None:
+        survey = self._mod("run_survey_stable", SURVEY_SCRIPT)
+        pids = [f"p{i:03d}" for i in range(1, 13)]
+        forward = survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES)
+        backward = survey.assign_answer_modes(list(reversed(pids)), survey.DEFAULT_MODE_SHARES)
+        self.assertEqual(forward, backward)
+        again = survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES)
+        self.assertEqual(forward, again)
+
+    def test_four_personas_keep_the_baseline_mode(self) -> None:
+        """n=4 保两次底，不能把 deliberate 一起抽空。
+
+        保底平票时按枚举顺序借人，会把排在第 0 位的 deliberate 借成 0——
+        于是 4 人试跑整批没有"认真算账"的基线，价格/意愿结论系统性偏非理性，
+        而文档写着"借的时候不会把谁抢成 0"。旧测试只断言两个保底模式存在，
+        所以这条路径一直没被测到。
+        """
+        survey = self._mod("run_survey_n4", SURVEY_SCRIPT)
+        for n in (4, 5, 6):
+            pids = [f"p{i:03d}" for i in range(1, n + 1)]
+            counts: dict[str, int] = {}
+            for mode in survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES).values():
+                counts[mode] = counts.get(mode, 0) + 1
+            self.assertGreaterEqual(counts.get("deliberate", 0), 1, f"n={n} 没有认真算账的人")
+
+    def test_questionnaire_mode_never_assigns_refusing(self) -> None:
+        """问卷模式没有 `refused` 通道：分到拒答人＝那句拒答被当成真实态度。
+
+        没有逐轮 transcript，就没有那一行可以标 `refused: true`；拒答句会以
+        普通短答的身份进 response，再进评分。所以这个模式下 refusing 必须为 0，
+        而它的份额要落到 deliberate（保留基线），不是凭空消失。
+        """
+        survey = self._mod("run_survey_qmode", SURVEY_SCRIPT)
+        for n in (4, 5, 6, 12):
+            pids = [f"p{i:03d}" for i in range(1, n + 1)]
+            got = survey.assign_answer_modes(pids, survey.DEFAULT_MODE_SHARES,
+                                             allow_refusing=False)
+            self.assertEqual(len(got), n)
+            self.assertNotIn("refusing", set(got.values()), f"n={n} 问卷模式分到了拒答人")
+            self.assertIn("deliberate", set(got.values()), f"n={n} 基线被抽空")
+
+    def test_bad_share_table_fails_loudly(self) -> None:
+        """写错键/负值在 `shares.get(m, 0)` 下是静默的，必须在入口炸。"""
+        survey = self._mod("run_survey_badshares", SURVEY_SCRIPT)
+        pids = [f"p{i:03d}" for i in range(1, 7)]
+        with self.assertRaises(SystemExit):
+            survey.assign_answer_modes(pids, {"deliberate": 0.5, "refuse": 0.5})
+        with self.assertRaises(SystemExit):
+            survey.assign_answer_modes(pids, {"deliberate": 0.5, "refusing": -0.5})
+        with self.assertRaises(SystemExit):
+            survey.assign_answer_modes(pids, {"deliberate": 1.5})
 
 
 class CollectTests(unittest.TestCase):
@@ -1528,7 +1659,9 @@ class StructuredAnswerTests(unittest.TestCase):
             with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.reader(handle))
             self.assertEqual(rows[0][0], "persona_id")
-            self.assertEqual(len(rows[0]), 9)
+            # 第 10 列是 probe_level：问卷模式留空，对话模式记到第几层追问。
+            self.assertEqual(len(rows[0]), 10)
+            self.assertEqual(rows[0][-1], "probe_level")
             self.assertEqual(len(rows) - 1, 16 * 3)
             self.assertEqual(audit["qa"]["rows"], 16 * 3)
 
@@ -3039,6 +3172,663 @@ class ReviewScopeFixTests(unittest.TestCase):
             proc = run(VALIDATE_SCRIPT, "anchors", "--file", str(anchors), "--strict")
             self.assertEqual(proc.returncode, 2)
             self.assertIn("midpoint_not_neutral", proc.stdout)
+
+
+class DialogueInterviewTests(unittest.TestCase):
+    """对话模式（P0）：提纲契约、哈希链、探测账本、引语溯源、旧档案免检。"""
+
+    PERSONAS = ["id,archetype,age,income,role",
+                "p001,A,32,10-20万,业主", "p002,B,41,20-30万,设计师"]
+    ANSWER_1 = ("临街。平时车流不断，夜里重卡一趟接一趟，孩子刚睡就被吵醒，我和爱人轮流起来哄。"
+                "以前租的房子在小区中间，反而安静些；现在这窗看着厚，边上却漏风，冬天能感觉到冷气往里钻。")
+    ANSWER_2 = ("上周四凌晨三点多，一趟接一趟的重卡，我醒了就再没睡着，第二天上班整个人发懵。"
+                "后来我数了一下，那一夜大概有七八趟，天亮了才安静下来，孩子也翻来覆去到六点。")
+    ANSWER_3 = ("我不会先看品牌，先看窗框厚度和玻璃配置，再问清安装要几天、拆旧谁来收尾。"
+                "价格是按平米算还是按套算也要问明白，去年邻居换窗拖了半个月，家里全是灰。")
+    QUOTE_1 = "平时车流不断，夜里重卡一趟接一趟，孩子刚睡就被吵醒"
+
+    def _guide(self, run_dir: Path) -> Path:
+        questions = run_dir / "01_brief" / "questions.json"
+        questions.write_text(json.dumps({"questions": [
+            {"qid": "q1", "text": "现在这扇窗你哪里最不满意？"},
+            {"qid": "q2", "text": "上一次被吵醒是什么时候？"},
+            {"qid": "q3", "text": "如果要换，你会先看什么？"},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        guide = run_dir / "01_brief" / "guide.json"
+        guide.write_text(json.dumps({
+            "guide_id": "g1", "version": 1,
+            "questions_sha256": hashlib.sha256(questions.read_bytes()).hexdigest(),
+            "topics": [
+                {"topic_id": "T1", "label": "现状", "main_qids": ["q1"],
+                 "probe_targets": ["哪一段"], "probe_depth_max": 2, "off_limits": ["收入明细"]},
+                {"topic_id": "T2", "label": "经历", "main_qids": ["q2"],
+                 "probe_targets": ["什么时候"], "probe_depth_max": 2, "off_limits": []},
+                {"topic_id": "T3", "label": "下次决定", "main_qids": ["q3"],
+                 "probe_targets": ["看什么"], "probe_depth_max": 1, "off_limits": []},
+            ],
+            "global_off_limits": ["政治"],
+            "stop_rules": {"max_turns": None},
+        }, ensure_ascii=False), encoding="utf-8")
+        return guide
+
+    @staticmethod
+    def _transcript(path: Path, rows: list[dict], wave: int = 1) -> None:
+        """主持人写的形态：不写 prev，等 collect 封存。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(
+            json.dumps({"turn": i, "wave": wave, **row}, ensure_ascii=False)
+            for i, row in enumerate(rows, start=1)) + "\n", encoding="utf-8")
+
+    def _run_dialogue(self, t: Path, *, report: str = "", collect: bool = True,
+                      min_chars: int = 40) -> Path:
+        run_dir = t / "run"
+        (run_dir / "01_brief").mkdir(parents=True, exist_ok=True)
+        (run_dir / "01_brief" / "brief.md").write_text("# 简报\n", encoding="utf-8")
+        (run_dir / "02_personas").mkdir(parents=True, exist_ok=True)
+        (run_dir / "02_personas" / "personas.csv").write_text(
+            "\n".join(self.PERSONAS) + "\n", encoding="utf-8")
+        guide = self._guide(run_dir)
+        (run_dir / "01_brief" / "plan.json").write_text(json.dumps({
+            "decision": {"criteria": [{"id": "c1", "label": "隔音", "terms": ["隔音", "吵"]}]},
+            "answers": {"modes": {"deliberate": 1.0}},
+        }, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "01_brief" / "plan_check.json").write_text(
+            '{"status":"ok","n_errors":0}', encoding="utf-8")
+
+        proc = run(STORE_SCRIPT, "init", "--run-dir", str(run_dir), "--scale", "pricing",
+                   "--anchor-set-id", "builtin-pricing-v2",
+                   "--dialogue", "--guide", str(guide))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        proc = run(SURVEY_SCRIPT,
+                   "--brief", str(run_dir / "01_brief" / "brief.md"),
+                   "--personas", str(run_dir / "02_personas" / "personas.csv"),
+                   "--plan", str(run_dir / "01_brief" / "plan.json"),
+                   "--questions", str(run_dir / "01_brief" / "questions.json"),
+                   "--guide", str(guide), "--dialogue",
+                   "--min-answer-chars", str(min_chars),
+                   "--tasks-dir", str(run_dir / "04_interviews"),
+                   "--out", str(run_dir / "04_interviews" / "responses.json"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        tr = run_dir / "04_interviews" / "transcripts"
+        self._transcript(tr / "p001__w1.jsonl", [
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 0, "text": "现在这扇窗你哪里最不满意？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 0, "text": self.ANSWER_1},
+            {"speaker": "interviewer", "kind": "probe", "ask_id": "q1-p1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 1, "text": "具体是哪一段最明显？"},
+            {"speaker": "respondent", "kind": "probe", "ask_id": "q1-p1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 1, "text": "窗扇和框那条缝，靠下角手放上去有风。"},
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q2", "qid": "q2",
+             "topic_id": "T2", "probe_level": 0, "text": "上一次被吵醒是什么时候？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q2", "qid": "q2",
+             "topic_id": "T2", "probe_level": 0, "text": self.ANSWER_2},
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q3", "qid": "q3",
+             "topic_id": "T3", "probe_level": 0, "text": "如果要换，你会先看什么？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q3", "qid": "q3",
+             "topic_id": "T3", "probe_level": 0, "refused": True,
+             "text": "这个我不想细说，换个话题。"},
+        ])
+        self._transcript(tr / "p002__w1.jsonl", [
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 0, "text": "现在这扇窗你哪里最不满意？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q1", "qid": "q1",
+             "topic_id": "T1", "probe_level": 0, "text": self.ANSWER_3},
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q2", "qid": "q2",
+             "topic_id": "T2", "probe_level": 0, "text": "上一次被吵醒是什么时候？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q2", "qid": "q2",
+             "topic_id": "T2", "probe_level": 0, "text": self.ANSWER_2},
+            {"speaker": "interviewer", "kind": "main", "ask_id": "q3", "qid": "q3",
+             "topic_id": "T3", "probe_level": 0, "text": "如果要换，你会先看什么？"},
+            {"speaker": "respondent", "kind": "main", "ask_id": "q3", "qid": "q3",
+             "topic_id": "T3", "probe_level": 0, "text": self.ANSWER_3},
+        ])
+
+        if collect:
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(tr),
+                       "--guide", str(guide),
+                       "--plan", str(run_dir / "01_brief" / "plan.json"),
+                       "--audit-out", str(run_dir / "04_interviews" / "audit.json"),
+                       "--min-chars", str(min_chars), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        (run_dir / "05_scores").mkdir(parents=True, exist_ok=True)
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "pricing",
+            "embedding_model": "bge-small-zh", "likert": [1, 2, 3, 4, 5],
+            "n_responses": 2, "mean_score": 3.0, "survey_pmf": [0.1, 0.2, 0.4, 0.2, 0.1],
+            "responses": [{"score": s, "meta": {"persona": {"id": pid}}}
+                          for pid, s in (("p001", 2.6), ("p002", 3.4))]},
+            ensure_ascii=False), encoding="utf-8")
+        (run_dir / "05_scores" / "summary.json").write_text('{"overall":{}}', encoding="utf-8")
+        (run_dir / "06_analysis").mkdir(parents=True, exist_ok=True)
+        (run_dir / "06_analysis" / "quality_review.md").write_text(
+            "# 质量抽检\n\n| 条目 | 像不像 | 算账 | 判据 | 核实 | 分 |\n|---|---|---|---|---|---|\n"
+            "| p001#1 | 4 | 4 | 4 | 4 | 4 |\n| p002#1 | 3 | 4 | 3 | 4 | 4 |\n"
+            "| p001#1/q2 | 4 | 3 | 4 | 4 | 4 |\n",
+            encoding="utf-8")
+        write_disclosure(run_dir, scale="pricing", grade="C", n_personas=2,
+                         anchor_set_id="builtin-pricing-v2")
+        body = report or (
+            "# 报告\n\n## 披露\n\n合成受访者研究，六要素见 01_brief/disclosure.json。\n"
+            "人设来源等级：C（纯合成）。\n\n## 人设库回流\n\n未回流：测试档案。\n"
+            "## 问答对照\n\n见 04_interviews/qa_matrix.csv。\n")
+        (run_dir / "07_report").mkdir(parents=True, exist_ok=True)
+        (run_dir / "07_report" / "report.md").write_text(body, encoding="utf-8")
+        return run_dir
+
+    # --- 正常路径 ---------------------------------------------------------
+    def test_dialogue_archive_verifies_and_coverage_is_derived(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, report=(
+                "# 报告\n\n## 披露\n\n六要素见 01_brief/disclosure.json。人设来源等级：C（纯合成）。\n"
+                "## 人设库回流\n\n未回流：测试档案。\n## 问答对照\n\n见 qa_matrix.csv。\n\n"
+                f">「{self.QUOTE_1}」——p001\n"))
+            cov = json.loads((run_dir / "04_interviews" / "coverage.json").read_text(encoding="utf-8"))
+            self.assertTrue(cov["chain"]["ok"])
+            self.assertEqual(cov["totals"]["turns"], 14)
+            # turns 数行、exchanges 数问答轮数。两者差一倍，只报一个就会被读成超支。
+            self.assertEqual(cov["totals"]["exchanges"], 7)
+            self.assertEqual(cov["totals"]["turns"], 2 * cov["totals"]["exchanges"])
+            self.assertEqual(cov["totals"]["probes"], 1)
+            self.assertEqual(cov["totals"]["refusals"], 1)
+            self.assertEqual(cov["by_topic"]["T3"]["status"], "refused")
+            self.assertEqual(cov["by_topic"]["T1"]["probe_level_reached"], 1)
+
+            responses = json.loads(
+                (run_dir / "04_interviews" / "responses.json").read_text(encoding="utf-8"))
+            p001 = next(i for i in responses if i["persona"]["id"] == "p001")
+            self.assertEqual([q["qid"] for q in p001["qa"]], ["q1", "q2"])
+            self.assertEqual(p001["refused_qids"], ["q3"])
+            self.assertTrue(p001["interview_source"].startswith("dialogue:"))
+
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            result = json.loads(proc.stdout.splitlines()[0])
+            self.assertTrue(result["interview"]["enabled"])
+            self.assertEqual(result["interview"]["quotes"]["ok"], 1)
+            self.assertEqual(result["status"], "ok")
+
+    # --- 跨人设折算 -------------------------------------------------------
+    @staticmethod
+    def _persona_entry(pid: str, answers: list[tuple[str, int, int]]) -> tuple[str, dict]:
+        """answers = [(qid, 正文字数, probe_level), ...]，一次问答 = 主持人 + 受访者两行。"""
+        rows: list[dict] = []
+        turn = 0
+        for qid, chars, level in answers:
+            kind = "main" if level == 0 else "probe"
+            ask_id = qid if level == 0 else f"{qid}-p{level}"
+            for speaker, text in (("interviewer", "问一句"), ("respondent", "答" * chars)):
+                turn += 1
+                rows.append({"turn": turn, "wave": 1, "speaker": speaker, "kind": kind,
+                             "ask_id": ask_id, "qid": qid, "topic_id": "T1",
+                             "probe_level": level, "text": text})
+        stem = f"{pid}__w1"
+        return stem, {"file": f"{stem}.jsonl", "persona_id": pid, "rows": rows}
+
+    def _fold(self, specs: list[tuple[str, list[tuple[str, int, int]]]],
+              guide: dict, floors: dict[str, int] | None = None) -> dict:
+        mod = load_script_module("collect_interviews_under_test", COLLECT_SCRIPT)
+        per: dict[str, dict] = {}
+        for pid, answers in specs:
+            stem, entry = self._persona_entry(pid, answers)
+            per[stem] = entry
+        floor_map = floors if floors is not None else {stem: 120 for stem in per}
+        return mod.build_coverage(guide, per, floor_map, {}, True)
+
+    ONE_TOPIC = {"topics": [{"topic_id": "T1", "label": "现状", "main_qids": ["q1"],
+                             "probe_depth_max": 1}]}
+
+    def test_topic_status_folds_across_personas_by_majority_not_worst(self) -> None:
+        """跨人设折算取多数，不取最差——但必须报出是谁薄了。
+
+        取最差时，12 人里只要 1 个短答，6 个 topic 就全判 thin，再撞上 verify 的
+        「topics_covered == 0 就阻断」，一场 11/12 答得饱满的访谈会被判成
+        "没问出可用内容"。12 人真跑就是这么暴露的（docs/ARCHITECTURE_PLAN.md §12.9e）。
+        """
+        cov = self._fold([("p001", [("q1", 400, 1)]),
+                          ("p002", [("q1", 380, 1)]),
+                          ("p003", [("q1", 60, 1)])], self.ONE_TOPIC)
+        t1 = cov["by_topic"]["T1"]
+        self.assertEqual(t1["status"], "covered")
+        self.assertEqual(t1["persona_status"], {"covered": 2, "thin": 1})
+        # 记的是人设 id，不是 transcript 主名：下游按 pid 过滤时 p003__w1 会全部落空。
+        self.assertEqual(t1["thin_personas"], ["p003"])
+        self.assertEqual(cov["totals"]["topics_covered"], 1)
+        # 少数派缺口不能被多数派吃掉：status 说 covered，账本仍要说有人没达标。
+        self.assertEqual(cov["totals"]["topics_with_gap"], 1)
+
+    def test_topic_status_goes_thin_when_most_personas_are_thin(self) -> None:
+        cov = self._fold([("p001", [("q1", 400, 1)]),
+                          ("p002", [("q1", 60, 1)]),
+                          ("p003", [("q1", 60, 1)])], self.ONE_TOPIC)
+        t1 = cov["by_topic"]["T1"]
+        self.assertEqual(t1["status"], "thin")
+        self.assertEqual(t1["persona_status"], {"covered": 1, "thin": 2})
+        self.assertEqual(t1["thin_personas"], ["p002", "p003"])
+        self.assertEqual(cov["totals"]["topics_thin"], 1)
+
+    def test_questions_within_one_persona_do_not_cancel_out(self) -> None:
+        """同一人设下，一问答得好、另一问很短 → 这个人算薄，不能被平均掉。"""
+        guide = {"topics": [{"topic_id": "T1", "label": "现状",
+                             "main_qids": ["q1", "q2"], "probe_depth_max": 1}]}
+        cov = self._fold([("p001", [("q1", 400, 1), ("q2", 50, 1)]),
+                          ("p002", [("q1", 400, 1), ("q2", 400, 1)]),
+                          ("p003", [("q1", 400, 1), ("q2", 400, 1)])], guide)
+        t1 = cov["by_topic"]["T1"]
+        self.assertEqual(t1["persona_status"], {"covered": 2, "thin": 1})
+        self.assertEqual(t1["thin_personas"], ["p001"])
+        self.assertEqual(t1["status"], "covered")
+
+    # --- 封存与口径 -------------------------------------------------------
+    def test_second_collect_on_a_sealed_archive_is_idempotent(self) -> None:
+        """已封存的档案再跑一次 collect 必须 already_sealed，不能判 broken。
+
+        链首行的 prev 本来就是空串；按真值判断会把它数成"没写 prev"，
+        于是每次重跑都要先删档案——断点续跑就废了。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            first = json.loads(
+                (run_dir / "04_interviews" / "coverage.json").read_text(encoding="utf-8"))
+
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--audit-out", str(run_dir / "04_interviews" / "audit.json"),
+                       "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            second = json.loads(
+                (run_dir / "04_interviews" / "coverage.json").read_text(encoding="utf-8"))
+            self.assertEqual({s["status"] for s in second["seal"]}, {"already_sealed"})
+            self.assertTrue(second["chain"]["ok"])
+            self.assertEqual(first["totals"], second["totals"])
+
+            # 封存后重跑，哈希也不该变——否则同一份档案每次重跑都换指纹。
+            self.assertEqual(first["chain"], second["chain"])
+
+    def test_unsealed_transcript_only_warns_in_the_interview_lint(self) -> None:
+        """主持人按任务卡不写 prev，所以 lint 未封存的档案只能警告，不能阻断。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, collect=False)
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--min-answer-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            gate = json.loads(proc.stdout)
+            self.assertEqual(gate["status"], "ok")
+            self.assertIn("transcript_unsealed", gate["by_code"])
+            self.assertNotIn("chain_broken", gate["by_code"])
+            # n_turns 数行、n_asks 数问答轮数：14 行 = 7 轮
+            self.assertEqual(gate["coverage"]["n_turns"], 14)
+            self.assertEqual(gate["coverage"]["n_asks"], 7)
+
+    def test_appending_after_sealing_is_resealed_not_broken(self) -> None:
+        """封存后主持人接着往下写，下一次 collect 要把尾部接进链，不能判死。
+
+        中途跑一次 collect 就把整场访谈判成"被篡改"，等于这套管线只能一次跑完，
+        断点续跑（run_survey 本来就支持）直接作废。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            path = run_dir / "04_interviews" / "transcripts" / "p001__w1.jsonl"
+            with path.open("a", encoding="utf-8") as fh:
+                for turn, speaker, ask_id, level, text in (
+                        (9, "interviewer", "q3-p1", 1, "那你打算先问哪一家？"),
+                        (10, "respondent", "q3-p1", 1, self.ANSWER_3)):
+                    fh.write(json.dumps({
+                        "turn": turn, "wave": 1, "speaker": speaker,
+                        "kind": "probe", "ask_id": ask_id, "qid": "q3",
+                        "topic_id": "T3", "probe_level": level, "text": text,
+                    }, ensure_ascii=False) + "\n")
+
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--audit-out", str(run_dir / "04_interviews" / "audit.json"),
+                       "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            cov = json.loads((run_dir / "04_interviews" / "coverage.json").read_text(encoding="utf-8"))
+            self.assertTrue(cov["chain"]["ok"])
+            self.assertEqual(cov["totals"]["turns"], 16)
+            statuses = {s["file"]: s for s in cov["seal"]}
+            self.assertEqual(statuses["p001__w1.jsonl"]["status"], "sealed")
+            self.assertEqual(statuses["p001__w1.jsonl"]["appended"], 2)
+            self.assertEqual(statuses["p002__w1.jsonl"]["status"], "already_sealed")
+
+    def test_sealing_keeps_fields_the_host_wrote(self) -> None:
+        """封存是加锁，不是改记录：主持人多写的 note 不能被抹掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, collect=False)
+            path = run_dir / "04_interviews" / "transcripts" / "p002__w1.jsonl"
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            lines[0]["note"] = "现场有回声，主持人重复了一遍"
+            path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+                            encoding="utf-8")
+
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            sealed = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(sealed.get("note"), "现场有回声，主持人重复了一遍")
+            self.assertIn("prev", sealed)
+
+    def test_second_wave_is_recorded_as_wave_two(self) -> None:
+        """第 2 波的账本必须写 2。骨架里 replicate 恒为 1，拿它当波次会把前后测混成同一波。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = t / "run"
+            (run_dir / "01_brief").mkdir(parents=True)
+            (run_dir / "04_interviews" / "transcripts").mkdir(parents=True)
+            guide = self._guide(run_dir)
+            (run_dir / "04_interviews" / "responses.json").write_text(json.dumps([{
+                "persona": {"id": "p001"}, "concept": "系统窗", "price": "",
+                "scale": "pricing", "research_type": "concept",
+                "questions": json.loads(
+                    (run_dir / "01_brief" / "questions.json").read_text(encoding="utf-8"))["questions"],
+                "replicate": 1, "answer_mode": "deliberate", "min_answer_chars": 40,
+                "response": "", "qa": [], "interview_mode": True, "wave": 2,
+                "transcript": "transcripts/p001__w2.jsonl",
+            }], ensure_ascii=False), encoding="utf-8")
+            self._transcript(
+                run_dir / "04_interviews" / "transcripts" / "p001__w2.jsonl", [
+                    {"speaker": "interviewer", "kind": "main", "ask_id": "q1", "qid": "q1",
+                     "topic_id": "T1", "probe_level": 0, "text": "现在这扇窗你哪里最不满意？"},
+                    {"speaker": "respondent", "kind": "main", "ask_id": "q1", "qid": "q1",
+                     "topic_id": "T1", "probe_level": 0, "text": self.ANSWER_1},
+                ], wave=2)
+
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--guide", str(guide), "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            cov = json.loads((run_dir / "04_interviews" / "coverage.json").read_text(encoding="utf-8"))
+            self.assertEqual(cov["personas"]["p001__w2"]["wave"], 2)
+
+    def test_coverage_finds_the_guide_when_the_flag_is_omitted(self) -> None:
+        """忘了 --guide 也要能从档案结构里找到提纲：空账比报错更难发现。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--out", str(t / "out" / "responses.json"),
+                       "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            cov = json.loads((t / "out" / "coverage.json").read_text(encoding="utf-8"))
+            self.assertTrue(cov["guide_given"])
+            self.assertEqual(cov["totals"]["topics_total"], 3)
+            self.assertEqual(cov["totals"]["topics_refused"], 1)
+
+    def test_last_answer_is_not_flagged_as_a_skipped_probe(self) -> None:
+        """访谈在最后一个回答处自然结束，不算"长回答却没追问就换题"。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, collect=False)
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       # 门槛 30：两条回答的净字数（65 / 73）都过 2×30，规则才真正触发
+                       "--min-answer-chars", "30",
+                       "--report", str(t / "interview.json"))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            gate = json.loads((t / "interview.json").read_text(encoding="utf-8"))
+            skipped = [w["where"] for w in gate["warnings"]
+                       if w["code"] == "probe_skipped_on_long_answer"]
+            self.assertIn("p002__w1.jsonl:turn2", skipped)     # q1 长答后直接跳 q2
+            self.assertNotIn("p002__w1.jsonl:turn6", skipped)  # q3 是最后一句
+
+    def test_joint_groups_work_without_an_explicit_replicates_flag(self) -> None:
+        """--replicates 默认 None，联合组那段不能直接拿它做算术（None + 1 会崩）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, collect=False)
+            groups = t / "groups.json"
+            groups.write_text(json.dumps({"groups": [
+                {"id": "J001", "members": ["p001", "p002"]}]}, ensure_ascii=False),
+                encoding="utf-8")
+            proc = run(SURVEY_SCRIPT,
+                       "--brief", str(run_dir / "01_brief" / "brief.md"),
+                       "--personas", str(run_dir / "02_personas" / "personas.csv"),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--plan", str(run_dir / "01_brief" / "plan.json"),
+                       "--joint-groups", str(groups),
+                       "--tasks-dir", str(t / "jt"),
+                       "--out", str(t / "jt" / "responses.json"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            manifest = json.loads(proc.stdout.splitlines()[0])
+            self.assertEqual(manifest["n_joint_groups"], 1)
+            self.assertEqual(manifest["replicates"], 2)
+
+    # --- 引语溯源 ---------------------------------------------------------
+    def test_fabricated_quote_blocks_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t, report=(
+                "# 报告\n\n## 披露\n\n六要素见 disclosure.json。人设来源等级：C（纯合成）。\n"
+                "## 人设库回流\n\n未回流。\n## 问答对照\n\n见 qa_matrix.csv。\n\n"
+                ">「我最后买了三玻两腔的，安装只用了半天就收工」——p001\n"))
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("引语无法溯源", proc.stderr)
+
+    def test_quote_spliced_from_two_turns_is_blocked(self) -> None:
+        """跨 turn 拼接：两头都真，连起来档案里没有过——必须失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            spliced = "平时车流不断，夜里重卡一趟接一趟，第二天上班整个人发懵"
+            run_dir = self._run_dialogue(t, report=(
+                "# 报告\n\n## 披露\n\n六要素见 disclosure.json。人设来源等级：C（纯合成）。\n"
+                "## 人设库回流\n\n未回流。\n## 问答对照\n\n见 qa_matrix.csv。\n\n"
+                f">「{spliced}」——p001\n"))
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("引语无法溯源", proc.stderr)
+
+    # --- 哈希链 -----------------------------------------------------------
+    def test_edited_transcript_is_caught_after_resealing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            path = run_dir / "04_interviews" / "transcripts" / "p001__w1.jsonl"
+            lines = path.read_text(encoding="utf-8").splitlines()
+            lines[3] = lines[3].replace("手放上去有风", "手放上去很凉")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("chain_broken", proc.stdout)
+
+            proc = run(COLLECT_SCRIPT,
+                       "--responses", str(run_dir / "04_interviews" / "responses.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--audit-out", str(run_dir / "04_interviews" / "audit.json"),
+                       "--min-chars", "40", "--strict")
+            self.assertEqual(proc.returncode, 2)
+            audit = json.loads((run_dir / "04_interviews" / "audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["status"], "invalid")
+    # --- 提纲对不上账 -----------------------------------------------------
+    def test_guide_edited_after_init_is_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            guide = run_dir / "01_brief" / "guide.json"
+            obj = json.loads(guide.read_text(encoding="utf-8"))
+            obj["topics"][0]["probe_depth_max"] = 3
+            guide.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("提纲在 init 之后被改过", proc.stderr)
+
+    def test_persona_without_transcript_blocks_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            (run_dir / "04_interviews" / "transcripts" / "p002__w1.jsonl").unlink()
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("没有 transcript", proc.stderr)
+
+    # --- 硬线 1：旧档案不追溯判死 -----------------------------------------
+    def test_archive_without_interview_mode_is_not_retro_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            # 抹掉对话模式的三样东西与开关，模拟升级前建的档案。
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["interview_mode"] = False
+            meta.pop("guide_sha256", None)
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            shutil.rmtree(run_dir / "04_interviews" / "transcripts")
+            (run_dir / "04_interviews" / "coverage.json").unlink()
+            (run_dir / "01_brief" / "guide.json").unlink()
+            responses_path = run_dir / "04_interviews" / "responses.json"
+            responses = json.loads(responses_path.read_text(encoding="utf-8"))
+            for item in responses:
+                item.pop("interview_mode", None)
+                item.pop("wave", None)
+                item.pop("transcript", None)
+            responses_path.write_text(json.dumps(responses, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse(json.loads(proc.stdout.splitlines()[0])["interview"]["enabled"])
+
+    def test_dialogue_artifacts_without_the_flag_are_flagged(self) -> None:
+        """产物在、开关没开：整套对话关卡会被静默跳过（漏了 init --dialogue）。
+
+        两个开关是分开的——`run_survey --dialogue` 产出 transcript，`run_store init
+        --dialogue` 才把 interview_mode 写进 run.json。漏了后者，哈希链、提纲指纹、
+        引语溯源全都不查，档案看起来齐备。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["interview_mode"] = False
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict")
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("interview_mode", proc.stdout + proc.stderr)
+
+    # --- 提纲关卡 ---------------------------------------------------------
+    def test_interview_gate_blocks_uncovered_question(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            guide = run_dir / "01_brief" / "guide.json"
+            obj = json.loads(guide.read_text(encoding="utf-8"))
+            obj["topics"][2]["main_qids"] = []          # q3 没有 topic
+            guide.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(guide),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("guide_qid_uncovered", proc.stdout)
+
+    def test_interview_gate_blocks_a_question_in_two_topics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            guide = run_dir / "01_brief" / "guide.json"
+            obj = json.loads(guide.read_text(encoding="utf-8"))
+            obj["topics"][1]["main_qids"] = ["q1"]
+            obj["topics"][2]["main_qids"] = ["q2"]
+            guide.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "interview", "--guide", str(guide),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            code = json.loads(proc.stdout)["by_code"]
+            self.assertTrue("guide_qid_dup" in code or "guide_qid_uncovered" in code, code)
+
+    def test_interview_gate_blocks_stale_questions_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            questions = run_dir / "01_brief" / "questions.json"
+            obj = json.loads(questions.read_text(encoding="utf-8"))
+            obj["questions"][0]["text"] = "换了一个题面。"
+            questions.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--questions", str(questions), "--strict")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("guide_questions_hash", proc.stdout)
+
+    def test_interview_gate_blocks_overrun_and_off_limit_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._run_dialogue(t)
+            path = run_dir / "04_interviews" / "transcripts" / "p001__w1.jsonl"
+            self._transcript(path, [
+                {"speaker": "interviewer", "kind": "main", "ask_id": "q1", "qid": "q1",
+                 "topic_id": "T1", "probe_level": 0, "text": "现在这扇窗你哪里最不满意？"},
+                {"speaker": "respondent", "kind": "main", "ask_id": "q1", "qid": "q1",
+                 "topic_id": "T1", "probe_level": 0, "text": self.ANSWER_1},
+                {"speaker": "interviewer", "kind": "probe", "ask_id": "q1-p3", "qid": "q1",
+                 "topic_id": "T1", "probe_level": 3, "text": "你收入明细是多少？"},
+                {"speaker": "respondent", "kind": "probe", "ask_id": "q1-p3", "qid": "q1",
+                 "topic_id": "T1", "probe_level": 3, "refused": True,
+                 "text": "这个我不想细说。"},
+            ])
+            proc = run(VALIDATE_SCRIPT, "interview",
+                       "--guide", str(run_dir / "01_brief" / "guide.json"),
+                       "--questions", str(run_dir / "01_brief" / "questions.json"),
+                       "--transcripts", str(run_dir / "04_interviews" / "transcripts"),
+                       "--strict")
+            self.assertEqual(proc.returncode, 2)
+            codes = json.loads(proc.stdout)["by_code"]
+            self.assertIn("probe_overrun", codes)
+            self.assertIn("off_limit_probe", codes)
+
+    # --- CLI 口径 ---------------------------------------------------------
+    def test_dialogue_mode_rejects_replicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = t / "personas.csv"
+            personas.write_text("\n".join(self.PERSONAS) + "\n", encoding="utf-8")
+            brief = t / "brief.md"
+            brief.write_text("# 简报\n", encoding="utf-8")
+            questions = t / "questions.json"
+            questions.write_text(json.dumps({"questions": [{"qid": "q1", "text": "第一反应？"}]},
+                                            ensure_ascii=False), encoding="utf-8")
+            guide = t / "guide.json"
+            guide.write_text(json.dumps({
+                "guide_id": "g", "questions_sha256": "",
+                "topics": [{"topic_id": "T1", "main_qids": ["q1"], "probe_depth_max": 1}],
+            }, ensure_ascii=False), encoding="utf-8")
+            proc = run(SURVEY_SCRIPT, "--brief", str(brief), "--personas", str(personas),
+                       "--questions", str(questions), "--guide", str(guide),
+                       "--dialogue", "--replicates", "2",
+                       "--out", str(t / "responses.json"))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--wave", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@
 3. **问法**：由专家按五问写 `questions.json`，通过 `--questions` 传入。省略时脚本只用 6 问示例集；正式研究不得省略。
 4. **访谈**：一位受访者一个独立无状态子代理（一人一份 task 文件），子代理只看到自己的人设与资料，写完 `results/<id>.json` 后由 `collect_interviews.py --strict` 汇总。不要求用户准备 LLM API Key。**开跑前必须提示 token 成本**（单人单次约 3k–8k tokens，50 人 × 2 轮约 30–80 万），建议先小样本 + 单轮 + 轻量模型。
    - **回答个性化**：任务文件按规则给出每轮情境示例（今日状态 / 刚发生的小事），要求各轮换时间、金额、场景、开头方式，不复用上一轮整句。不再从固定情境池抽取，也不需要 `--seed`。
-   - **带计划跑**：`run_survey.py --plan` 注入判据、六种回答方式倾向与联网核实规则；`collect_interviews.py --plan` 出判据覆盖 / 回答方式 / `【核实过】` 来源四分类。允许敷衍与非理性（跟风、喜好、习惯），敷衍者不因字数少被判不合格；声称核实却给不出来源的单列为疑似编造。
+   - **带计划跑**：`run_survey.py --plan` 注入判据、七种回答方式倾向（含拒答，仅 `--dialogue` 生效）与联网核实规则；`collect_interviews.py --plan` 出判据覆盖 / 回答方式 / `【核实过】` 来源四分类。允许敷衍与非理性（跟风、喜好、习惯），敷衍者不因字数少被判不合格；声称核实却给不出来源的单列为疑似编造。对话模式（`--dialogue`）另走逐轮主持人任务卡 + transcript 哈希链，见 `SKILL.md` §6e。
 5. **存档**：每次调研一个目录 `output/runs/<run_id>/`，由 `run_store.py init` 建立（含 `research_type`）、`run_store.py analyze --dims` 派生统计事实与任意维度分群、`run_store.py verify --strict --zip` 体检打包。人设、每人资料与来源、逐轮访谈原文、评分、分群、定性分析、报告全部在内；报告末尾必须附归档清单。研究简报写入 `01_brief/brief.md`。
 6. **分析与报告可变**：分群维度用 `analyze --dims` 指定；定性分析由专家写入 `06_analysis/qualitative.md` 并在报告中内联；报告由专家按 `templates/report.md` 写，章节按决策裁剪。**不要所有调研都输出同一份固定报告。**
 7. **不做 connector**：第一版只有 Agent + Skill + 本地脚本。任何 API Key 都由用户自己配置，专家包内不写任何密钥。
