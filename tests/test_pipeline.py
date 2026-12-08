@@ -4332,5 +4332,219 @@ class MultiModelTests(unittest.TestCase):
             self.assertFalse(any("模型异质性" in p for p in result["problems"]))
 
 
+class CrossModelTests(unittest.TestCase):
+    """compare_stimuli --cross-model：同一套设置、两批驱动模型。八项契约指纹不全同、
+    models_sha256 相同、主持人模型不一致都要阻断；三态 gate 按两条实验线判定
+    （Spearman 0.85 拟衡线、分群漂移 0.2 实验线）。"""
+
+    PERSONAS_CSV = (
+        "id,archetype\n"
+        "p001,算账型\np002,算账型\np003,口碑型\np004,口碑型\np005,从众型\np006,从众型\n"
+    )
+
+    def _cross_run(self, root: Path, name: str, scores: dict, models: dict,
+                   moderator: str = "", guide_sha: str = "sha256:aa") -> Path:
+        run_dir = root / name
+        for sub in ("00_meta", "01_brief", "02_personas", "04_interviews", "05_scores"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        (run_dir / "02_personas" / "personas.csv").write_text(
+            self.PERSONAS_CSV, encoding="utf-8")
+        (run_dir / "01_brief" / "questions.json").write_text(
+            '{"core":[{"text":"q"}]}', encoding="utf-8")
+        (run_dir / "00_meta" / "run.json").write_text(
+            json.dumps({"guide_sha256": guide_sha}), encoding="utf-8")
+        rows = [{"score": v, "meta": {"persona": {"id": pid}}} for pid, v in scores.items()]
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "purchase_intent",
+            "embedding_model": "bge", "anchor_sha256": "bb",
+            "responses": rows, "n_responses": len(rows),
+        }, ensure_ascii=False), encoding="utf-8")
+        manifest: dict = {"models": models}
+        if moderator:
+            manifest["dialogue"] = {"moderator_model": moderator}
+        (run_dir / "04_interviews" / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        return run_dir
+
+    def _cross(self, a: Path, b: Path) -> subprocess.CompletedProcess:
+        return run(COMPARE_SCRIPT, "--cross-model", "--run-a", str(a), "--run-b", str(b))
+
+    @staticmethod
+    def _models(model: str) -> dict:
+        return {pid: model for pid in ("p001", "p002", "p003", "p004", "p005", "p006")}
+
+    # --- 阻断路径 ---------------------------------------------------------
+
+    def test_contract_mismatch_blocks_cross_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._cross_run(t, "run_a", {}, self._models("model-a"))
+            b = self._cross_run(t, "run_b", {}, self._models("model-b"),
+                                guide_sha="sha256:bb")
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("契约不一致[guide_sha256]", proc.stderr)
+
+    def test_identical_model_assignment_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._cross_run(t, "run_a", {}, self._models("model-a"))
+            b = self._cross_run(t, "run_b", {}, self._models("model-a"))
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("不是跨模型对照", proc.stderr)
+
+    def test_missing_models_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._cross_run(t, "run_a", {}, self._models("model-a"))
+            b = self._cross_run(t, "run_b", {}, None)
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("模型分配记录", proc.stderr)
+
+    def test_moderator_mismatch_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._cross_run(t, "run_a", {}, self._models("model-a"), moderator="m1")
+            b = self._cross_run(t, "run_b", {}, self._models("model-b"), moderator="m2")
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("主持人模型不一致", proc.stderr)
+
+    def test_missing_moderator_warns_instead_of_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            scores = {"p001": 3.0, "p002": 3.0, "p003": 2.0,
+                      "p004": 2.0, "p005": 4.0, "p006": 4.0}
+            a = self._cross_run(t, "run_a", scores, self._models("model-a"))
+            b = self._cross_run(t, "run_b", dict(scores), self._models("model-b"))
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            result = json.loads((a / "08_compare" / "cross_model.json")
+                                .read_text(encoding="utf-8"))
+            self.assertTrue(any("主持人模型" in w for w in result["warnings"]))
+
+    # --- 三态 gate ---------------------------------------------------------
+
+    def _gated_pair(self, t: Path, scores_b: dict) -> dict:
+        scores_a = {"p001": 3.0, "p002": 3.0, "p003": 2.0,
+                    "p004": 2.0, "p005": 4.0, "p006": 4.0}
+        a = self._cross_run(t, "run_a", scores_a, self._models("model-a"),
+                            moderator="m1")
+        b = self._cross_run(t, "run_b", scores_b, self._models("model-b"),
+                            moderator="m1")
+        proc = self._cross(a, b)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads((a / "08_compare" / "cross_model.json")
+                          .read_text(encoding="utf-8"))
+
+    def test_model_robust_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._gated_pair(Path(tmp), {
+                "p001": 3.1, "p002": 3.1, "p003": 2.1,
+                "p004": 2.1, "p005": 3.9, "p006": 3.9})
+            self.assertEqual(result["gate"]["status"], "model_robust")
+            self.assertEqual(result["segments"]["spearman"], 1.0)
+            self.assertEqual(result["run_a"]["model_counts"], {"model-a": 6})
+            self.assertEqual(result["run_b"]["model_counts"], {"model-b": 6})
+
+    def test_direction_only_gate_when_a_segment_drifts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._gated_pair(Path(tmp), {
+                "p001": 3.3, "p002": 3.3, "p003": 2.0,
+                "p004": 2.0, "p005": 4.0, "p006": 4.0})
+            self.assertEqual(result["gate"]["status"], "direction_only")
+            self.assertEqual(result["segments"]["spearman"], 1.0)
+            self.assertEqual(result["overall"]["share_abs_over_line"], round(2 / 6, 4))
+
+    def test_model_dependent_gate_when_ordering_flips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._gated_pair(Path(tmp), {
+                "p001": 2.0, "p002": 2.0, "p003": 3.0,
+                "p004": 3.0, "p005": 4.0, "p006": 4.0})
+            self.assertEqual(result["gate"]["status"], "model_dependent")
+            self.assertEqual(result["segments"]["spearman"], 0.5)
+
+    def test_same_model_personas_are_reported_as_zero_info(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            scores_a = {"p001": 3.0, "p002": 3.0, "p003": 2.0,
+                        "p004": 2.0, "p005": 4.0, "p006": 4.0}
+            scores_b = dict(scores_a)
+            models_a = {"p001": "model-a", "p002": "model-a", "p003": "model-b",
+                        "p004": "model-b", "p005": "model-b", "p006": "model-b"}
+            models_b = {"p001": "model-b", "p002": "model-b", "p003": "model-b",
+                        "p004": "model-b", "p005": "model-b", "p006": "model-b"}
+            a = self._cross_run(t, "run_a", scores_a, models_a, moderator="m1")
+            b = self._cross_run(t, "run_b", scores_b, models_b, moderator="m1")
+            proc = self._cross(a, b)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            result = json.loads((a / "08_compare" / "cross_model.json")
+                                .read_text(encoding="utf-8"))
+            # p003–p006 两臂同模型：对模型差异零信息，要点名
+            self.assertTrue(any("零信息" in w for w in result["warnings"]))
+
+    # --- run_survey：主持人模型登记 ---------------------------------------
+
+    def _survey_dialogue(self, t: Path, *extra: str) -> subprocess.CompletedProcess:
+        personas = t / "personas.csv"
+        personas.write_text("id,age,income,location,occupation,role,budget,"
+                            "scenario,pain_point,info_source\n"
+                            "p001,30,80000,昆明,教师,自住业主,中档,新房,漏水,朋友\n",
+                            encoding="utf-8")
+        brief = t / "brief.md"
+        brief.write_text("# 简报\n", encoding="utf-8")
+        questions = t / "questions.json"
+        questions.write_text(json.dumps(
+            {"questions": [{"qid": "q1", "text": "第一反应？"}]},
+            ensure_ascii=False), encoding="utf-8")
+        guide = t / "guide.json"
+        guide.write_text(json.dumps({
+            "guide_id": "g", "questions_sha256": "",
+            "topics": [{"topic_id": "T1", "main_qids": ["q1"], "probe_depth_max": 1}],
+        }, ensure_ascii=False), encoding="utf-8")
+        return run(SURVEY_SCRIPT, "--brief", str(brief), "--personas", str(personas),
+                   "--questions", str(questions), "--guide", str(guide),
+                   "--dialogue", "--wave", "1", "--tasks-dir", str(t / "iv"),
+                   "--out", str(t / "responses.json"), *extra)
+
+    def test_moderator_model_is_recorded_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proc = self._survey_dialogue(t, "--moderator-model", " glm-x ")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            manifest = json.loads((t / "iv" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["dialogue"]["moderator_model"], "glm-x")
+
+            t2 = t / "no_flag"
+            t2.mkdir()
+            proc = self._survey_dialogue(t2)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            manifest = json.loads((t2 / "iv" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("moderator_model", manifest["dialogue"],
+                             "未传时键不出现，旧档案形状逐字节不变")
+
+    def test_moderator_model_requires_dialogue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            personas = t / "personas.csv"
+            personas.write_text(
+                "id,age,income,location,occupation,role,budget,scenario,"
+                "pain_point,info_source\n"
+                "p001,30,80000,昆明,教师,自住业主,中档,新房,漏水,朋友\n",
+                encoding="utf-8")
+            questions = t / "questions.json"
+            questions.write_text(json.dumps(
+                {"questions": [{"qid": "q1", "text": "第一反应？"}]},
+                ensure_ascii=False), encoding="utf-8")
+            proc = run(SURVEY_SCRIPT, "--brief", str(t / "brief.md"),
+                       "--personas", str(personas), "--questions", str(questions),
+                       "--moderator-model", "glm-x",
+                       "--out", str(t / "responses.json"))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--moderator-model", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

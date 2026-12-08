@@ -1001,6 +1001,10 @@ def main() -> int:
                         help="Dialogue mode: render a per-interview host card driven by guide.json; "
                              "the transcript (not results/<id>.json) is the artifact")
     parser.add_argument("--guide", help="01_brief/guide.json; required with --dialogue")
+    parser.add_argument("--moderator-model", default="",
+                        help="Dialogue only: model every moderator subagent must use; recorded "
+                             "into manifest.dialogue so the archive shows which model played "
+                             "which role (respondents are already in manifest.models)")
     parser.add_argument("--wave", type=positive_int, default=1,
                         help="Interview wave for the transcript name; one run holds one wave "
                              "(pre/post = two run dirs), see SKILL.md 6e")
@@ -1058,6 +1062,9 @@ def main() -> int:
                 f"一场访谈连提纲里的题都问不完（至少 {budget['n_main']}）")
     elif args.guide:
         raise SystemExit("--guide only applies to --dialogue")
+    if args.moderator_model and not args.dialogue:
+        raise SystemExit("--moderator-model only applies to --dialogue: "
+                         "问卷模式没有主持人角色，受访者的模型走 personas.csv 的 model 列")
     if args.dialogue and args.joint_groups:
         raise SystemExit("--dialogue 不支持联合访谈：一组多人轮流对话会破坏一人一场的隔离")
 
@@ -1378,6 +1385,8 @@ def main() -> int:
             "budget": budget,
             "transcripts_dir": str(tasks_root / "transcripts"),
         }
+        if args.moderator_model:
+            manifest["dialogue"]["moderator_model"] = args.moderator_model.strip()
     if model_map:
         manifest["models"] = model_map
     if research:

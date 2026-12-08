@@ -220,7 +220,7 @@ scenario, pain_point, info_source, research_angle, archetype
 
 > ⚠️ **开跑前必须先跟用户说清 token 成本。** 每个子代理都要重新载入系统提示、工具定义、研究简报、人设和资料，单人单次约 3k–8k tokens；50 人 × 2 轮约 **30 万–80 万 tokens**。同时给出三条建议：
 > 1. 首次用 **10–15 人 + `--replicates 1`** 试跑；
-> 2. **轻量受访者通道**：敷衍（perfunctory）与受限（constrained）型受访者的子代理、以及首次试跑的全部子代理，起子代理时直接指定轻量模型（`model: lite`）——回答短、推理浅的角色用重模型是浪费。**用户指定多模型清单时**：按 archetype × answer_mode **分层平衡**写进 personas.csv 的 `model` 列（不随机——模型效应与人设效应会混杂），`run_survey.py` 全量登记进 `manifest.models`，扇出时照登记值逐人传 `model` 参数；多模型档案的报告必须写「模型异质性」一节（`verify` 会拦），分群差异先对照 `segments.model` 排除模型伪影；
+> 2. **轻量受访者通道**：敷衍（perfunctory）与受限（constrained）型受访者的子代理、以及首次试跑的全部子代理，起子代理时直接指定轻量模型（`model: lite`）——回答短、推理浅的角色用重模型是浪费。**用户指定多模型清单时**：按 archetype × answer_mode **分层平衡**写进 personas.csv 的 `model` 列（不随机——模型效应与人设效应会混杂），`run_survey.py` 全量登记进 `manifest.models`，扇出时照登记值逐人传 `model` 参数；多模型档案的报告必须写「模型异质性」一节（`verify` 会拦），分群差异先对照 `segments.model` 排除模型伪影。**各角色的模型都要落档**：受访者看 `manifest.models`；对话模式主持人生成任务卡时用 `run_survey.py --moderator-model <模型>` 登记进 `manifest.dialogue.moderator_model`，扇出主持人照登记值传参，跨模型对照两臂的主持人模型必须相同（主持人是测量工具）。**跨模型稳健性对照**用 `compare_stimuli.py --cross-model --run-a <A> --run-b <B>`：报告措辞照三态 gate 抄不得改写——`model_robust` 可写「结论对驱动模型稳健」；`direction_only` 只写「方向/排序一致」并如实列漂移幅度与阈值；`model_dependent` 不得写任何排序性结论；`not_assessable` 写「本次无法评估」；
 > 3. **分批 8–10 个并行**，每批做完立刻收集。
 
 ```bash
