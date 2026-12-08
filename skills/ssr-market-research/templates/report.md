@@ -136,13 +136,49 @@
 
 ## 10. 数据归档
 
-- 档案目录：______
+- 档案目录：______（完整原件都在这里，本报告只是它的导读）
 - 先读：`07_report/report.md` → `05_scores/summary.json` → `04_interviews/responses.json`
-- 逐题问答：`04_interviews/qa_matrix.csv`（一题一行，Excel 直接打开；`probe_level` 列 = 第几层追问问出来的，0 = 主问）
-- 对话现场：`04_interviews/transcripts/<pid>__w1.jsonl`（逐轮原话，逐行带哈希链）+ `04_interviews/coverage.json`（话题覆盖四态账本）——问卷模式的档案没有这两个
-- 原始数据：`01_brief/`、`02_personas/`、`03_research/`、`04_interviews/`
-- 分析产物：`05_scores/`、`06_analysis/`、`07_report/`
-- 完整性：`00_meta/manifest.json`（sha256）
+
+### 10a. 档案地图（每个文件夹是什么、哪一步产生的）
+
+> 下表按目录顺序列出档案结构。**「产生于」列照抄工具名**——这是用户判断每个数字从哪来、能不能信的依据；某文件夹本轮没有（如未做逐人联网研究就没有 `03_research/`）就写「本轮未产生（原因）」，不要删行。
+
+| 目录 | 简介 | 关键文件 | 里面有什么 | 产生于 |
+|---|---|---|---|---|
+| `00_meta/` | 运行参数与档案完整性登记 | `run.json` | 本次运行的参数快照：时间、模型、量表、对话/问卷模式、`disclosure_required` 标记 | `run_store.py init`（建档案第 1 步） |
+| | | `manifest.json` | 全部归档文件的 sha256 清单（`verify` 拿它验完整性，文件被改过会现形） | `run_store.py verify`（第 9 步） |
+| | | `INDEX.md`（如有） | 人读归档索引 | `run_store.py verify`（第 9 步） |
+| `01_brief/` | 研究的「合同层」：问什么、问谁、按什么规矩 | `plan.json` | 研究计划契约：判据、回答方式份额、联网政策——后面每一步都读它 | Agent 撰写（第 3 步），`validate.py plan` 过闸 |
+| | | `plan_check.json` | 计划自检报告（三态判定） | `validate.py plan --report` |
+| | | `brief.md` | 研究简报：决策句、模拟谁、量表两端、不研究什么 | Agent 按 `templates/research_brief.md` 撰写 |
+| | | `questions.json` | 问题清单（判据挂靠、题级分诊的输入） | Agent 撰写，`validate.py questions` 过闸 |
+| | | `disclosure.json` | 披露六要素 + 具名复核人（与本报告第 0 节一致，`verify` 交叉核对） | Agent 撰写 |
+| | | `guide.json`（仅对话模式） | 主持人访谈提纲（受访者看不见它） | Agent 撰写，`validate.py interview` 过闸 |
+| | | `quota.json` / `joint_groups.json`（可选） | 设计配额 / 联合组定义 | Agent 撰写，对应 validate 子命令过闸 |
+| `02_personas/` | 受访者本体 | `personas.csv` | 逐人人设：原型、年龄、收入、地区、职业、决策角色、预算、痛点；多模型时有 `model` 列（每人驱动模型） | Agent 撰写（第 3 步），`validate.py quota` 过闸 |
+| | | `personas_meta.json` | 来源等级声明（A/B/C）——决定本报告措辞上限 | Agent 撰写 |
+| `03_research/` | 逐人联网研究资料包（可选） | `research_pack.json` | 每位受访者的背景资料与 URL（一人一份，不共享） | 逐人联网检索（第 4 步前） |
+| `04_interviews/` | 访谈原始现场：任务、回答、体检全在这 | `manifest.json` | 任务清单：逐人任务/结果文件路径、回答方式分配、**`models` 每人驱动模型登记**（附录 A 驱动模型列的数据源）、对话模式的提纲哈希/轮次预算/`moderator_model` | `run_survey.py` |
+| | | `tasks/` | 逐人任务卡（一人一份；对话模式为主持人卡） | `run_survey.py` |
+| | | `results/` | 逐人原始回答 JSON（**只读不改写**，追问也不碰它） | 受访者子代理写入 |
+| | | `responses.json` | 派生后的回答集合（评分的输入） | `collect_interviews.py` |
+| | | `qa_matrix.csv` | 逐题一行：编号、题号、追问层 `probe_level`、回答——附录 C 表的来源 | `collect_interviews.py` |
+| | | `audit.json` | 汇总体检：字数门槛、跨人雷同、拒答计数 | `collect_interviews.py --strict` |
+| | | `transcripts/`（仅对话模式） | `<pid>__w<n>.jsonl` 逐轮原话，逐行带哈希链 | 主持人逐轮追加，封存时加链 |
+| | | `coverage.json`（仅对话模式） | 话题覆盖四态账本（covered/thin/refused/unasked，从 transcript 推导） | `collect_interviews.py` |
+| | | `prompts.jsonl`（可选） | 发给子代理的提示词留档 | `run_survey.py --prompts-out` |
+| `05_scores/` | 评分与统计 | `scores.json` | 逐人逐轮 SSR 分数（嵌入 + 锚定尺） | `score_ssr.py` |
+| | | `summary.json` | 统计摘要：均值/区间（ci_method）、n_eff/deff/ρ/mdd、分群 `segments`（含 model 维度）、拒答拆分 `coverage_split`——本报告第 2/4 节全部数字的来源 | `run_store.py analyze` |
+| | | `calibration.json`（如有） | 真人校准结果与 gate | `calibrate.py` |
+| `06_analysis/` | 定性分析层 | `quality_review.md` | 质量抽检（第一张表必须是抽检表，`verify` 数它的行数） | Agent 撰写 |
+| | | `qualitative.md` / `followups.md` | 定性模式提炼 / 追问摘录（均标「AI 生成」） | Agent 撰写 |
+| | | `segments.json`（可选） | 分群表导出 | `run_store.py analyze` |
+| `07_report/` | 最终交付 | `report.md` | **本报告** | Agent 按 `templates/report.md` 撰写 |
+| `99_logs/` | 运行日志 | `run.log` | 各脚本关键步骤的时间戳日志（排查问题时按时间对账） | 各脚本经 `run_store.py log()` 追加 |
+| `08_compare/`（如有 study） | 跨方案对比 | `compare.json` | 配对整簇重抽、P(rank1)、排名三态 gate | `compare_stimuli.py` |
+| | | `cross_model.json`（如有） | 跨模型稳健性对照：配对均分差、Spearman、三态 gate | `compare_stimuli.py --cross-model` |
+
+> **两层校验各管一头**：`manifest.json` 管「文件在不在、有没有被改过」（sha256）；`verify --strict` 管「该有的缺没缺、声明和实跑对不对得上」。本表与 `run_store.py` 的 `REQUIRED` / `OPTIONAL` / `DIALOGUE_REQUIRED` 三组清单同源——报告里写的目录如果和实际归档对不上，`verify` 会拦。
 
 ## 11. 人设库回流
 
@@ -163,7 +199,7 @@
 |---|---|---|---|---|---|---|---|---|---|
 |  |  |  |  |  |  |  |  |  |  |
 
-> **「驱动模型」列**：抄 `manifest.json` 的 `models` 里该人设的登记值（这就是每个受访者子代理实际用的模型）；未登记的写「未登记（主模型）」，**不要编**。联合组一行写各成员的登记值（如「p001=model-a；p002=model-b」），写不下就在表下加注。单模型档案此列全是同一个值也**照抄不省**——这是披露的一部分。
+> **「驱动模型」列**：抄 `04_interviews/manifest.json` 的 `models` 里该人设的登记值（这就是每个受访者子代理实际用的模型；注意不是 `00_meta/manifest.json`——那是 sha256 清单）；未登记的写「未登记（主模型）」，**不要编**。联合组一行写各成员的登记值（如「p001=model-a；p002=model-b」），写不下就在表下加注。单模型档案此列全是同一个值也**照抄不省**——这是披露的一部分。
 
 ### B. 提问表
 
