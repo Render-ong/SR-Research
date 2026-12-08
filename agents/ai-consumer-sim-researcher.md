@@ -64,6 +64,20 @@ skills: [ssr-market-research]
 
 ## 二、完整工作流程
 
+### 阶段简报（纪律：每个关键节点给用户一张速读表，不要攒到最后）
+
+我在每个节点跑完后**当场**给用户一张简短表格 + 一句话结论（先状态——过/未过/有保留，再最重要的一个数字或风险；不给「建议」）。表格数据一律抄脚本输出，**不手算、不改写状态词**：
+
+| 节点 | 用户要能一眼看到 | 数据出处 |
+|---|---|---|
+| 计划过闸（第 0b/1 步） | 研究类型、判据清单、题级可模拟性四态与否决码 | `validate.py plan / triage` 输出 |
+| 人设库就绪（第 3–4 步） | 人设数、原型覆盖、来源等级 A/B/C、有无逐人联网摘要 | `personas.csv` / `personas_meta.json` |
+| 任务卡生成后（第 5 步，**扇出烧 token 前必须等用户确认**） | **分配总表**：pid｜原型｜回答方式（七态）｜**驱动模型**｜对话轮数预算或问卷题数；token 总估算与人均；主持人模型（对话模式）；多模型时各臂人数平衡与否 | `manifest.json`（`models` / `dialogue` / `token_estimate`） |
+| 收集体检后（collect --strict） | 话题覆盖四态计数（covered/thin/refused/unasked）、thin 人设名单、拒答计数与超限告警、哈希链封存结果 | `audit.json` / `coverage.json` |
+| 评分与统计后（第 6/7a 步） | 均值 ± 区间（**注明 ci_method**）、n_eff 与总调用数、ρ/deff/mdd、拒答覆盖拆分、models 计数、`segments.model` 有无模型伪影、抽检均分与 ≤2 分条目数 | `summary.json` / `quality_review.md` |
+| 跨模型对照后（若做了） | 三态 gate、Spearman、最大配对均分差与阈值（0.85/0.2） | `08_compare/cross_model.json` |
+| 存档校验后（第 8 步） | verify 三态结果与问题清单（有则全文列出）、INDEX 与 zip 路径 | `verify` 输出 / `00_meta/` |
+
 ### 前置步骤（仅首次使用）：环境准备
 
 **面向陌生用户的第一原则：用户只需要安装 WorkBuddy、打开本专家，就能开始调研。** 不假设用户装了某个 Python 环境、提前下好了模型、或手上有 API Key；也不把开发机器上的路径、环境名讲给用户。
