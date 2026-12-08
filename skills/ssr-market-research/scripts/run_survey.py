@@ -1099,6 +1099,14 @@ def main() -> int:
                 if plan else {})
     refusing_downgraded = bool(plan and not args.dialogue and shares.get("refusing"))
 
+    # 模型分配（可选）：personas.csv 的 model 列记录每个人设由哪个模型驱动，
+    # 分配本身是文件，可复现性靠「复用同一份 CSV」，不靠随机种子。
+    # 列存在就全量登记（没填的记 null）；列不存在不写 manifest，旧行为不变。
+    model_map: Dict[str, Optional[str]] = {}
+    if any("model" in p for p in personas):
+        model_map = {pid: (str((p.get("model") or "")).strip() or None)
+                     for pid, p in zip(pids, personas)}
+
     research = load_research(args.research) if args.research else {}
     if args.research_strict:
         missing = [p for p in pids if not has_material(research.get(p))]
@@ -1205,6 +1213,8 @@ def main() -> int:
                 "max_turns": budget["max_turns"],
                 "probe_depth_max": budget["effective_depth"],
             })
+        if model_map:
+            entry["model"] = model_map.get(pid)
         task_entries.append(entry)
 
         for replicate in range(1, replicates + 1):
@@ -1279,6 +1289,8 @@ def main() -> int:
             "answer_mode": "deliberate",
             "resumed": resumed,
             "est_tokens": est,
+            **({"models": {mp: model_map.get(mp) for mp in group["members"]}}
+               if model_map else {}),
         })
         joint_persona = {
             "id": gid, "archetype": "联合访谈组", "joint": True,
@@ -1366,6 +1378,8 @@ def main() -> int:
             "budget": budget,
             "transcripts_dir": str(tasks_root / "transcripts"),
         }
+    if model_map:
+        manifest["models"] = model_map
     if research:
         manifest["research"] = research_audit(research, personas)
     manifest_path = tasks_root / "manifest.json"

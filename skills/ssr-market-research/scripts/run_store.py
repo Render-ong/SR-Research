@@ -773,6 +773,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         raise SystemExit("scores.json contains no scored responses")
     personas = load_personas(run_dir)
     persona_source = load_persona_meta(run_dir)
+    # 模型异质性：personas.csv 带 model 列时自动追加一个 model 维度——走的是
+    # 与其他维度完全相同的整簇重抽机制，不另造一套统计。这里只呈现计数事实。
+    persona_models = {
+        pid: str((p or {}).get("model") or "").strip()
+        for pid, p in personas.items()
+    }
+    persona_models = {pid: m for pid, m in persona_models.items() if m}
     boot_n = int(getattr(args, "bootstrap", 0) or 0)
 
     persona_scores: Dict[str, List[float]] = defaultdict(list)
@@ -835,6 +842,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         stability = {"available": False, "note": "每人只有 1 轮回答，无法估计稳定性。"}
 
     dims = [d.strip() for d in (args.dims or "").split(",") if d.strip()] or DEFAULT_DIMS
+    if persona_models and "model" not in dims:
+        dims.append("model")
     segments: Dict[str, List[Dict[str, Any]]] = {}
     for dim in dims:
         # Keep the persona split, not just the flat values: the bootstrap must
@@ -1078,6 +1087,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             "这些组之间不要做「谁高谁低」的判断。"
             % (len(widened), MIN_CLUSTERS_FOR_PERCENTILE, ", ".join(widened[:5])))
 
+    model_counts: Dict[str, int] = {}
+    for m in persona_models.values():
+        model_counts[m] = model_counts.get(m, 0) + 1
+    if len(model_counts) > 1:
+        warnings.append(
+            f"本次回答由 {len(model_counts)} 个不同模型驱动（"
+            + "、".join(f"{m}×{n}" for m, n in sorted(model_counts.items())) + "）："
+            "分群差异必须对照 segments.model 判断是模型效应还是人设效应，"
+            "报告必须写「模型异质性」一节。")
+
     summary = {
         "generated_at": now_iso(),
         "run_id": (read_json(run_dir / "00_meta" / "run.json", {}) or {}).get("run_id", run_dir.name),
@@ -1102,6 +1121,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             "note": "A/B/C 是来源等级，不是质量分数；等级只在报告里约束措辞与推算范围。",
         },
         "research": research,
+        "models": None if not model_counts else {
+            "source": "personas.csv:model",
+            "n_models": len(model_counts),
+            "counts": model_counts,
+        },
         "segments": segments,
         "joint_groups": joint_groups,
         "warnings": warnings,
@@ -1155,6 +1179,7 @@ STUDY_CONTRACT = [
     ("embedding_model", "嵌入模型"),
     ("is_true_ssr", "评分内核"),
     ("guide_sha256", "访谈提纲"),
+    ("models_sha256", "模型分配"),
 ]
 
 
@@ -1275,6 +1300,16 @@ def check_study(study_dir: Path) -> Dict[str, Any]:
             "n_responses": scores.get("n_responses"),
             "n_personas": len(load_personas(run_dir)),
         })
+        # 模型分配指纹：manifest.models 是 run_survey 从 personas.csv 的 model 列
+        # 原样抄下来的 {pid: 模型|null}。内容哈希（sort_keys 后整串）——CSV 行序
+        # 不变、列名不改，改了任何一人的分配就是换了一组回答者。
+        stim_manifest = read_json(run_dir / "04_interviews" / "manifest.json", None)
+        stim_models = stim_manifest.get("models") \
+            if isinstance(stim_manifest, dict) else None
+        if isinstance(stim_models, dict) and stim_models:
+            canonical = json.dumps(stim_models, sort_keys=True, ensure_ascii=False)
+            entry["models_sha256"] = "sha256:" + hashlib.sha256(
+                canonical.encode("utf-8")).hexdigest()
         rows.append(entry)
 
     hashed = [r for r in rows if r.get("anchor_sha256")]
@@ -1294,6 +1329,16 @@ def check_study(study_dir: Path) -> Dict[str, Any]:
         problems.append(
             "有方案没有访谈提纲哈希而其他方案有（" + "、".join(unguided[:5]) + "）："
             "对话模式与问卷模式的回答形态不同，不能放进同一个 study 比较。")
+
+    modeled = [r["id"] for r in rows if r.get("models_sha256")]
+    unmodeled = [r["id"] for r in rows if not r.get("models_sha256")]
+    if modeled and unmodeled:
+        # 一半方案登记了模型分配、一半没有：没登记的无法证明用同一批驱动模型，
+        # 模型效应会混进方案差异。全部方案都没有分配（单模型旧档案）不拦。
+        problems.append(
+            "有方案没有模型分配记录而其他方案有（" + "、".join(unmodeled[:5]) + "）："
+            "缺记录的方案无法证明与登记过的方案用同一批驱动模型；"
+            "给全部方案补 personas.csv 的 model 列并重跑 run_survey。")
 
     shared: Dict[str, Any] = {}
     for key, label in STUDY_CONTRACT:
@@ -1499,6 +1544,27 @@ def cmd_verify(args: argparse.Namespace) -> int:
     missing = [(label, rel) for label, rel in required_entries(meta)
                if not (run_dir / rel).exists()]
     problems: List[str] = [f"missing required: {rel}" for _, rel in missing]
+
+    # 模型分配对账：manifest.models 是唯一事实源（run_survey 从 personas.csv 的
+    # model 列原样抄下来）。没有这个键 = 单模型旧档案，整段跳过，不追溯判死。
+    verify_manifest = read_json(run_dir / "04_interviews" / "manifest.json", None)
+    _raw_models = verify_manifest.get("models") if isinstance(verify_manifest, dict) else None
+    models_map: Dict[str, Any] = {}
+    if isinstance(_raw_models, dict) and _raw_models:
+        models_map = _raw_models
+        model_roster = load_personas(run_dir)
+        ghosts = sorted(pid for pid in models_map
+                        if pid not in model_roster and not str(pid).startswith("J"))
+        if ghosts:
+            problems.append(
+                f"manifest.models 里有人设不在 personas.csv（{'、'.join(ghosts[:5])}）："
+                "模型分配与人设库不同步，重跑 run_survey.py 重新生成 manifest")
+        unrecorded = sorted(pid for pid in model_roster if pid not in models_map)
+        if unrecorded:
+            problems.append(
+                f"{len(unrecorded)} 个人设没有模型分配记录（{'、'.join(unrecorded[:5])}）："
+                "model 列存在时每个人设都必须登记（没填的记 null）；"
+                "重跑 run_survey.py")
 
     responses_path = run_dir / "04_interviews" / "responses.json"
     responses = read_json(responses_path, None)
@@ -1787,6 +1853,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
             problems.append(
                 "report.md does not declare whether validated personas were flowed back "
                 "into personas_lib.jsonl (must state 已回流/未回流及原因)")
+        # 模型异质性披露：多模型驱动时读者必须知道每个人设用的是哪个模型，
+        # 否则「这群人更乐观」和「模型 A 更乐观」分不开。
+        distinct_models = sorted({m for m in models_map.values() if m})
+        if len(distinct_models) >= 2 and "模型异质性" not in report_text:
+            problems.append(
+                "report.md does not declare 模型异质性 (本次由 "
+                + "、".join(distinct_models) + " 多模型驱动；每个人设用了哪个模型、"
+                "未分配的人设落在哪个默认模型，必须逐人写清)")
         # 用户明确要求"人设信息 / 给他的提问 / 他的回答"进最终结果：这里只查
         # 附录在不在，表格准不准仍归 Agent 判断（弱检查）。
         if qa_enabled and "问答对照" not in report_text:

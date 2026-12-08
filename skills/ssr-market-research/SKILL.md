@@ -253,7 +253,7 @@ scenario, pain_point, info_source, research_angle, archetype
 
 > ⚠️ **先跟用户说清成本，再开跑。** 每个子代理都要重新载入系统提示、工具定义、研究简报、人设与资料。经验值：单人单次约 3k–8k tokens；50 人 × 2 轮 = **30 万–80 万 tokens 量级**。开跑前必须提示，并给出三条降本建议：
 > 1. 首次试跑用 **10–15 人 + `--replicates 1`**；
-> 2. **轻量受访者通道**：敷衍（perfunctory）与受限（constrained）型受访者的子代理、以及首次试跑的全部子代理，起子代理时直接指定轻量/快速模型（如 `model: lite`）——这些角色的回答短、推理浅，用重模型是浪费；
+> 2. **轻量受访者通道**：敷衍（perfunctory）与受限（constrained）型受访者的子代理、以及首次试跑的全部子代理，起子代理时直接指定轻量/快速模型（如 `model: lite`）——这些角色的回答短、推理浅，用重模型是浪费。**用户指定多模型清单时**：按 archetype × answer_mode **分层平衡**写进 personas.csv 的 `model` 列（不随机——模型效应与人设效应会混杂），`run_survey.py` 全量登记进 `manifest.models`，扇出时照登记值逐人传 `model` 参数；多模型档案的报告必须写「模型异质性」一节（`verify` 会拦），分群差异先对照 `segments.model` 排除模型伪影；
 > 3. **分批 8–10 个并行**，每批完成后立即收集。
 
 ```bash

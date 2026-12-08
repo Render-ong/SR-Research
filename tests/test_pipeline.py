@@ -4099,5 +4099,238 @@ class ReviewDefencePathsTests(unittest.TestCase):
             self.assertFalse(any("含拒答" in w for w in summary["warnings"]))
 
 
+class MultiModelTests(unittest.TestCase):
+    """personas.csv 的可选 model 列：登记进 manifest、analyze 自动追加 model 维度、
+    study/verify 对账。列不存在时一切行为不变——单模型旧档案不追溯。"""
+
+    def _model_personas(self, path: Path) -> None:
+        path.write_text(
+            "id,age,income,location,occupation,role,budget,scenario,pain_point,info_source,model\n"
+            "p001,30,80000,昆明,教师,自住业主,中档,新房,漏水,朋友,model-a\n"
+            "p002,40,90000,昆明,医生,自住业主,中档,旧房,噪音,同事,model-b\n"
+            "p003,50,70000,昆明,司机,自住业主,低档,旧房,渗漏,邻居,\n",
+            encoding="utf-8",
+        )
+
+    # --- 1. run_survey：model 列 → manifest -----------------------------
+
+    def test_model_column_is_recorded_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "personas.csv"
+            self._model_personas(csv_path)
+            tasks = tmp_path / "iv"
+            proc = run(SURVEY_SCRIPT, "--brief", str(CONCEPT), "--personas", str(csv_path),
+                       "--questions", str(write_questions(tmp_path / "q.json")),
+                       "--replicates", "1", "--tasks-dir", str(tasks),
+                       "--out", str(tmp_path / "responses.json"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            manifest = json.loads((tasks / "manifest.json").read_text(encoding="utf-8"))
+            # 列存在就全量登记：没填的人设记 null，不能静默消失。
+            self.assertEqual(manifest["models"],
+                             {"p001": "model-a", "p002": "model-b", "p003": None})
+            by_pid = {t["persona_id"]: t for t in manifest["tasks"]}
+            self.assertEqual(by_pid["p001"]["model"], "model-a")
+            self.assertIsNone(by_pid["p003"]["model"])
+
+    def test_without_model_column_manifest_has_no_models_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks = tmp_path / "iv"
+            proc = run(SURVEY_SCRIPT, "--brief", str(CONCEPT), "--personas", str(PERSONAS),
+                       "--questions", str(write_questions(tmp_path / "q.json")),
+                       "--replicates", "1", "--tasks-dir", str(tasks),
+                       "--out", str(tmp_path / "responses.json"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            manifest = json.loads((tasks / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("models", manifest,
+                             "no model column -> old archive shape, byte for byte")
+
+    # --- 2. analyze：model 维度走现有整簇重抽机制 -----------------------
+
+    def _analyze(self, t: Path, rows: list[dict], with_model: bool = True) -> dict:
+        run_dir = t / "run"
+        if with_model:
+            (run_dir / "02_personas").mkdir(parents=True, exist_ok=True)
+            self._model_personas(run_dir / "02_personas" / "personas.csv")
+        (run_dir / "05_scores").mkdir(parents=True, exist_ok=True)
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "purchase_intent",
+            "embedding_model": "bge-small-zh", "likert": [1, 2, 3, 4, 5],
+            "n_responses": len(rows), "mean_score": 3.0,
+            "survey_pmf": [0.1, 0.2, 0.4, 0.2, 0.1], "responses": rows,
+        }, ensure_ascii=False), encoding="utf-8")
+        proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads((run_dir / "05_scores" / "summary.json").read_text(encoding="utf-8"))
+
+    def test_analyze_auto_adds_model_dim_and_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = self._analyze(Path(tmp), [
+                {"score": 2.6, "meta": {"persona": {"id": "p001"}}},
+                {"score": 3.9, "meta": {"persona": {"id": "p002"}}},
+                {"score": 3.0, "meta": {"persona": {"id": "p003"}}},
+            ])
+            self.assertIn("model", summary["segments"],
+                          "model dim must ride the same cluster-bootstrap machinery")
+            groups = {g["group"] for g in summary["segments"]["model"]}
+            self.assertEqual(groups, {"model-a", "model-b"})
+            self.assertEqual(summary["models"]["n_models"], 2)
+            self.assertEqual(summary["models"]["counts"], {"model-a": 1, "model-b": 1})
+            self.assertTrue(any("不同模型驱动" in w for w in summary["warnings"]))
+
+    def test_analyze_without_model_column_stays_silent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = self._analyze(Path(tmp), [
+                {"score": 2.6, "meta": {"persona": {"id": "p001"}}},
+            ], with_model=False)
+            self.assertNotIn("model", summary["segments"])
+            self.assertIsNone(summary["models"])
+            self.assertFalse(any("不同模型驱动" in w for w in summary["warnings"]))
+
+    # --- 3. study check：模型分配是指纹，两方案分不同 → 阻断 ------------
+
+    def _stim_run(self, root: Path, sid: str, models: dict) -> Path:
+        run_dir = root / sid
+        for sub in ("00_meta", "01_brief", "02_personas", "04_interviews", "05_scores"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        (run_dir / "02_personas" / "personas.csv").write_text(
+            "id\np001\np002\n", encoding="utf-8")
+        (run_dir / "01_brief" / "questions.json").write_text(
+            '{"core":[{"text":"q"}]}', encoding="utf-8")
+        (run_dir / "00_meta" / "run.json").write_text(
+            json.dumps({"guide_sha256": "sha256:aa"}), encoding="utf-8")
+        (run_dir / "05_scores" / "scores.json").write_text(json.dumps({
+            "backend": "local", "is_true_ssr": True, "scale": "purchase_intent",
+            "embedding_model": "bge", "anchor_sha256": "bb",
+            "responses": [{"score": 3.0, "meta": {"persona": {"id": "p001"}}}],
+            "n_responses": 1, "mean_score": 3.0,
+        }, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "04_interviews" / "manifest.json").write_text(
+            json.dumps({"models": models}, ensure_ascii=False), encoding="utf-8")
+        return run_dir
+
+    def _study_check(self, study_dir: Path, report: Path) -> subprocess.CompletedProcess:
+        return run(STORE_SCRIPT, "study", "check", "--study-dir", str(study_dir),
+                   "--report", str(report), "--strict")
+
+    def test_study_check_blocks_divergent_model_assignment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._stim_run(tmp_path, "run_a", {"p001": "model-a", "p002": "model-b"})
+            self._stim_run(tmp_path, "run_b", {"p001": "model-b", "p002": "model-a"})
+            (tmp_path / "study.json").write_text(json.dumps({
+                "study_id": "s", "shared": {}, "stimuli": [
+                    {"id": "A", "run_dir": "run_a"},
+                    {"id": "B", "run_dir": "run_b"},
+                ]}, ensure_ascii=False), encoding="utf-8")
+            proc = self._study_check(tmp_path, tmp_path / "check.json")
+            self.assertNotEqual(proc.returncode, 0)
+            result = json.loads((tmp_path / "check.json").read_text(encoding="utf-8"))
+            self.assertTrue(any("模型分配" in p for p in result["problems"]),
+                            "two stimuli with swapped model assignment must be blocked")
+
+    def test_study_check_accepts_identical_model_assignment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._stim_run(tmp_path, "run_a", {"p001": "model-a", "p002": None})
+            self._stim_run(tmp_path, "run_b", {"p001": "model-a", "p002": None})
+            (tmp_path / "study.json").write_text(json.dumps({
+                "study_id": "s", "shared": {}, "stimuli": [
+                    {"id": "A", "run_dir": "run_a"},
+                    {"id": "B", "run_dir": "run_b"},
+                ]}, ensure_ascii=False), encoding="utf-8")
+            proc = self._study_check(tmp_path, tmp_path / "check.json")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads((tmp_path / "check.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["status"], "ok")
+            self.assertTrue(result["shared"].get("models_sha256"))
+
+    # --- 4. verify：模型对账 + 报告披露 ---------------------------------
+
+    def _archive(self, t: Path) -> Path:
+        run_dir = t / "run"
+        proc = run(STORE_SCRIPT, "init", "--run-dir", str(run_dir), "--name", "模型测试",
+                   "--research-type", "concept", "--scale", "purchase_intent",
+                   "--brief", str(CONCEPT))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        csv_path = t / "personas.csv"
+        self._model_personas(csv_path)
+        shutil.copy2(csv_path, run_dir / "02_personas" / "personas.csv")
+        responses = run_dir / "04_interviews" / "responses.json"
+        proc = run(SURVEY_SCRIPT, "--brief", str(run_dir / "01_brief" / "brief.md"),
+                   "--personas", str(run_dir / "02_personas" / "personas.csv"),
+                   "--questions", str(write_questions(t / "q.json")),
+                   "--replicates", "1", "--tasks-dir", str(run_dir / "04_interviews"),
+                   "--out", str(responses))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        skeleton = json.loads(responses.read_text(encoding="utf-8"))
+        fill_results(run_dir / "04_interviews" / "results", skeleton, interview_text)
+        proc = run(COLLECT_SCRIPT, "--responses", str(responses),
+                   "--results-dir", str(run_dir / "04_interviews" / "results"),
+                   "--audit-out", str(run_dir / "04_interviews" / "audit.json"), "--strict")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run(SCORE_SCRIPT, "--responses", str(responses), "--backend", "fallback",
+                   "--out", str(run_dir / "05_scores" / "scores.json"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (run_dir / "07_report" / "report.md").write_text(
+            "# 报告\n\n## 人设库回流\n\n未回流：本轮为试水。\n", encoding="utf-8")
+        return run_dir
+
+    def _manifest_models(self, run_dir: Path) -> dict:
+        manifest_path = run_dir / "04_interviews" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIn("models", manifest)
+        return manifest, manifest_path
+
+    def test_verify_demands_model_heterogeneity_disclosure_for_multi_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            run_dir = self._archive(t)
+            manifest, manifest_path = self._manifest_models(run_dir)
+
+            # 两臂 → 报告必须写「模型异质性」
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                       "--allow-fallback")
+            self.assertNotEqual(proc.returncode, 0)
+            result = json.loads(proc.stdout)
+            self.assertTrue(any("模型异质性" in p for p in result["problems"]))
+
+            # 补上披露后该问题消失（其余缺件不管，只盯这一条）
+            report = run_dir / "07_report" / "report.md"
+            report.write_text(report.read_text(encoding="utf-8")
+                              + "\n## 模型异质性\n\np001/p003 由 model-a 驱动，p002 由 model-b。\n",
+                              encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                       "--allow-fallback")
+            result = json.loads(proc.stdout)
+            self.assertFalse(any("模型异质性" in p for p in result["problems"]))
+
+            # 幽灵 pid：分配里有人设不在 personas.csv
+            manifest["models"]["p999"] = "model-a"
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                       "--allow-fallback")
+            result = json.loads(proc.stdout)
+            self.assertTrue(any("不在 personas.csv" in p for p in result["problems"]))
+
+            # 漏登记：有人设不在 models 键里
+            del manifest["models"]["p999"]
+            del manifest["models"]["p002"]
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                       "--allow-fallback")
+            result = json.loads(proc.stdout)
+            self.assertTrue(any("没有模型分配记录" in p for p in result["problems"]))
+
+            # 单模型：不需要「模型异质性」章节
+            manifest["models"] = {pid: "model-a" for pid in ("p001", "p002", "p003")}
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                       "--allow-fallback")
+            result = json.loads(proc.stdout)
+            self.assertFalse(any("模型异质性" in p for p in result["problems"]))
+
+
 if __name__ == "__main__":
     unittest.main()
