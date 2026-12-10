@@ -460,6 +460,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     # 新档案自动开披露关卡；旧档案没有这个键，verify 就不按新标准要求它，
     # 这样「旧档案照样能 verify」这条设计目标还成立。
     meta.setdefault("disclosure_required", True)
+    # 模型三关（附录 A 驱动模型列 / 主持人模型 / 扇出回执对账）用独立的开关，
+    # 不复用 disclosure_required：披露关卡 2026-12-07 就有了，主持人模型登记是
+    # 2026-12-08 才加的——这两天之间的对话档案有披露键但没有主持人键，若拿披露键
+    # 当开关，它们会被追溯判死。新键只在本次改动之后建档时写入，旧档案没有它就
+    # 整段跳过（同 disclosure_required 的处理方式）。
+    meta.setdefault("model_gates_required", True)
     write_json(meta_path, meta)
     log(run_dir, f"init name={meta['name']} type={meta['research_type']} scale={meta['scale']}")
     print(json.dumps({"status": "ok", "run_dir": str(run_dir), "meta": str(meta_path)}, ensure_ascii=False))
@@ -1535,6 +1541,68 @@ def check_quote(quote: str, texts: List[str]) -> str:
     return verdict
 
 
+def persona_table_header(text: str) -> str:
+    """人设表的表头行（表头含「编号」或 pid/id 的那张表），找不到返回空串。
+
+    按结构认表、不按「附录 A」标题认：标题措辞会改，表头 + 分隔行的形状不会。
+    有多张候选表时优先带「原型」的那张——附录 C 逐人问答表也有「编号」列，
+    取第一张会把两张表搞混（缺列与通过都可能判错）；判据由调用方查「原型」。
+    这一关只查「这一列在不在」——值抄没抄对仍是弱检查之外的事。
+    """
+    candidates: List[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        header = line.strip()
+        if not header.startswith("|"):
+            continue
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if not re.match(r"^\|[\s:\-|]+\|$", nxt):
+            continue
+        if "编号" in header or re.search(r"(?i)\|\s*(pid|id)\s*\|", header):
+            candidates.append(header)
+    for header in candidates:
+        if "原型" in header:
+            return header
+    return candidates[0] if candidates else ""
+
+
+DISPATCH_KINDS = ("respondent", "moderator", "joint")
+
+
+def read_dispatch_log(path: Path) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """dispatch_log.jsonl -> (rows, bad_line_numbers)。
+
+    一行一个起过的子代理：pid / model_arg / session_id / kind / ts。这文件只能
+    主代理写（脚本起不了子代理），所以它是**申报**不是证据——见 AGENTS.md 偏差
+    登记「有对账、无防伪」。坏行（不是 JSON 对象、kind 不认识、model_arg 空、
+    kind 非 moderator 却没有 pid）整行记坏而不是静默跳过：跳过等于那次扇出没记录。
+    """
+    rows: List[Dict[str, Any]] = []
+    bad: List[int] = []
+    if not path.is_file():
+        return rows, bad
+    for lineno, line in enumerate(
+            path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            bad.append(lineno)
+            continue
+        if not isinstance(obj, dict):
+            bad.append(lineno)
+            continue
+        kind = str(obj.get("kind") or "respondent").strip()
+        pid = str(obj.get("pid") or "").strip()
+        arg = str(obj.get("model_arg") or "").strip()
+        if kind not in DISPATCH_KINDS or not arg or (kind != "moderator" and not pid):
+            bad.append(lineno)
+            continue
+        rows.append(obj)
+    return rows, bad
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     if not run_dir.is_dir():
@@ -1544,6 +1612,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     missing = [(label, rel) for label, rel in required_entries(meta)
                if not (run_dir / rel).exists()]
     problems: List[str] = [f"missing required: {rel}" for _, rel in missing]
+    # 警告走独立通道：不影响 status，但必须出现在输出里。静默的"查到了 0 条"
+    # 与"没查"在文件里长得一样，所以缺回执这件事要可数地说出来。
+    warnings: List[str] = []
 
     # 模型分配对账：manifest.models 是唯一事实源（run_survey 从 personas.csv 的
     # model 列原样抄下来）。没有这个键 = 单模型旧档案，整段跳过，不追溯判死。
@@ -1801,6 +1872,122 @@ def cmd_verify(args: argparse.Namespace) -> int:
             "02_personas/personas_meta.json 缺失或 grade 非法：人设来源等级没声明，"
             "读者无法判断结论能推到多远（未声明一律按 C 对待）")
 
+    # 模型三关（只对新档案生效：run.json 有 model_gates_required 键）。旧档案
+    # 没有这个键就整段跳过——2026-12-08 之前的对话档案有披露键但没有主持人键，
+    # 拿披露键当开关会把它们追溯判死。
+    model_gates = meta.get("model_gates_required") is True
+    dialogue_block = (verify_manifest.get("dialogue")
+                      if isinstance(verify_manifest, dict) else None)
+    moderator = str((dialogue_block or {}).get("moderator_model") or "").strip()
+    if model_gates:
+        if isinstance(dialogue_block, dict) or meta.get("interview_mode") is True:
+            if not moderator:
+                problems.append(
+                    "对话档案缺主持人模型登记（04_interviews/manifest.json 的 "
+                    "dialogue.moderator_model 为空/不存在）：重跑 run_survey.py --dialogue "
+                    "并带 --moderator-model；主持人由主代理自己担当时写「主代理转发」。")
+
+    # 扇出回执对账：manifest.models 是"应该用什么"，dispatch_log 是"实际传了什么"。
+    # 两者不符 → 档案的可复现性已经失效（要么登记错、要么传参错），阻断。
+    # 只有登记没有回执 → 警告（可数地说出 0/N，不静默通过）。
+    dispatch_path = run_dir / "04_interviews" / "dispatch_log.jsonl"
+    dispatch_rows, dispatch_bad = read_dispatch_log(dispatch_path)
+    if model_gates:
+        if dispatch_bad:
+            problems.append(
+                f"04_interviews/dispatch_log.jsonl 第 {'、'.join(map(str, dispatch_bad[:5]))} 行"
+                "不是合法回执（须为 JSON 对象、kind ∈ respondent/moderator/joint、"
+                "model_arg 非空、非主持人行有 pid）：回执必须一行一个子代理"
+                "（json.dumps 写，不手写 JSONL），坏行等于那次扇出没有记录。")
+        # 联合组：manifest.joint_groups 把组号映射到成员，一条 J 行覆盖全组
+        # （一个子代理同时扮演整组并协商）。不做这层换算，联合档里每个成员都会
+        # 被误报「没有回执」——假警告跑几次就没人看了。
+        joint_members: Dict[str, List[str]] = {}
+        raw_groups = (verify_manifest.get("joint_groups")
+                      if isinstance(verify_manifest, dict) else None)
+        if isinstance(raw_groups, list):
+            for group in raw_groups:
+                if not isinstance(group, dict):
+                    continue
+                gid = str(group.get("id") or "").strip()
+                members = group.get("members")
+                if gid and isinstance(members, list) and members:
+                    joint_members[gid] = [str(m).strip() for m in members]
+
+        by_pid: Dict[str, List[str]] = defaultdict(list)
+        moderator_args: List[str] = []
+        lonely_groups: List[str] = []
+        for row in dispatch_rows:
+            kind = str(row.get("kind") or "respondent").strip()
+            arg = str(row.get("model_arg") or "").strip()
+            pid = str(row.get("pid") or "").strip()
+            if kind == "moderator":
+                moderator_args.append(arg)
+                continue
+            if kind == "joint" or (pid.startswith("J") and pid not in models_map):
+                members = joint_members.get(pid)
+                if not members:
+                    lonely_groups.append(pid)
+                    continue
+                for member in members:
+                    by_pid[member].append(arg)
+                continue
+            by_pid[pid].append(arg)
+        # 主持人行：有则对账；没有不警告——主代理转发形态下主持人不是子代理，
+        # 没有独立的扇出行，这条回执天然可选。缺主持人登记已由上面一条阻断。
+        if moderator and moderator_args:
+            disagree = sorted({a for a in moderator_args if a and a != moderator})
+            if disagree:
+                problems.append(
+                    f"主持人模型与回执不符：manifest 登记「{moderator}」，"
+                    f"dispatch_log 记「{'、'.join(disagree)}」——登记的是测量工具，"
+                    "两处不一致时无法证明两臂主持人相同。")
+        if lonely_groups:
+            warnings.append(
+                f"dispatch_log 有 {len(set(lonely_groups))} 条联合组回执在 manifest.json 的 "
+                f"joint_groups 里找不到组号（{'、'.join(sorted(set(lonely_groups))[:5])}）："
+                "这条回执覆盖不到任何成员，等于没记。")
+        if models_map:
+            unverified: List[str] = []
+            for pid, registered in models_map.items():
+                received = by_pid.get(pid)
+                if not received:
+                    unverified.append(pid)
+                    continue
+                actual = sorted({a for a in received if a})
+                if not actual:
+                    unverified.append(pid)
+                    continue
+                reg = "" if registered is None else str(registered).strip()
+                if not reg:
+                    # null 的语义：personas.csv 的 model 列没填 = 未指定。
+                    # 未指定却有实际用过的模型，就是"登记与执行不符"，不是"没登记"。
+                    problems.append(
+                        f"{pid} 的模型登记为未指定（null），dispatch_log 却记了"
+                        f"「{'、'.join(actual)}」：登记值必须是实际执行值。")
+                elif actual != [reg]:
+                    problems.append(
+                        f"{pid} 的模型登记「{reg}」与 dispatch_log「{'、'.join(actual)}」"
+                        "不符：扇出时照登记值传参，两处不一致说明传错了或登记错了。")
+            if unverified:
+                reason = ("dispatch_log.jsonl 不存在（回执未留存）"
+                          if not dispatch_path.is_file()
+                          else "dispatch_log.jsonl 缺这些人设的行")
+                warnings.append(
+                    f"{len(unverified)}/{len(models_map)} 个人设登记了驱动模型但没有扇出回执"
+                    f"（{'、'.join(sorted(unverified)[:5])}）：{reason}；"
+                    "回执是主代理的申报，缺了就只能信登记。")
+            ghosts = sorted(pid for pid in by_pid if pid not in models_map)
+            if ghosts:
+                warnings.append(
+                    f"dispatch_log 记了 {len(ghosts)} 个 manifest.models 里没有的人设"
+                    f"（{'、'.join(ghosts[:5])}）：要么 pid 写错，要么登记漏了这些人，"
+                    "这条回执对不上任何登记值。")
+        elif dispatch_rows:
+            # 有日志但没有 models 键：多半是 personas.csv 没 model 列，登记这一步漏了。
+            warnings.append(
+                "04_interviews/dispatch_log.jsonl 有回执，但 manifest.json 没有 models 键"
+                "（personas.csv 没有 model 列）：实际用过的模型没有落进档案。")
     # 计划是契约：写了但自检没过，等于没写。
     plan_check_path = run_dir / "01_brief" / "plan_check.json"
     plan_check = read_json(plan_check_path, None)
@@ -1867,6 +2054,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
             problems.append(
                 "report.md has no 问答对照 appendix (人设表 / 提问表 / 逐人问答表); "
                 "read 04_interviews/qa_matrix.csv instead of retyping the rows")
+        # 附录 A 的「驱动模型」列：模板 report.md 本来就有这一列，脚本此前只查
+        # 「问答对照」四个字在不在，列缺了也照样过——2026-12-10 漏过一整份深访报告。
+        # 这一关只查表头列在不在；值抄得对不对（是否照 manifest.models 抄）不在
+        # 机械判定范围内，但缺列必须阻断：那一列是披露的一部分。
+        if model_gates:
+            header = persona_table_header(report_text)
+            if not header or "原型" not in header:
+                # 连人设表都没认出来（表换了形态、或附录 A 整段没写）——只警告。
+                # 这一关的靶子是「表在、列缺」；把「表不在」也判成缺列，是拿一句
+                # 不准的话去阻断，读数的人会被指向错误的地方。
+                warnings.append(
+                    "报告里找不到含「编号」+「原型」的人设表表头，无法核对「驱动模型」"
+                    "列：附录 A 若没有这张表，或列名换了写法，这一关会静默失效。")
+            elif "驱动模型" not in header:
+                problems.append(
+                    "report.md 附录 A 人设表表头缺「驱动模型」列：逐人抄 "
+                    "04_interviews/manifest.json 的 models 登记值，未登记的写"
+                    "「未登记（主模型）」，单模型档案也照抄不省"
+                    "（templates/report.md 本来就有这一列）。")
         if disclosure["required"]:
             if "披露" not in report_text:
                 problems.append(
@@ -1928,6 +2134,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "optional_present": optional_present,
         "optional_missing": optional_missing,
         "problems": problems,
+        "warnings": warnings,
         "qa_checks": qa_checks,
         "interview": interview,
         "disclosure": disclosure,

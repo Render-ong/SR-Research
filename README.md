@@ -236,7 +236,7 @@ plan.json（Agent 写 + validate 自检）
   → score_ssr.py             embedding + SSR 公式 → scores.json
   → run_store.py analyze     分布 / 稳定性 / 分群 / 按人设整簇自举（n_eff、deff、ρ、mdd）/ --against 波次位移 → summary.json
   → Agent 写                 quality_review.md 抽检表 + qualitative.md + report.md
-  → run_store.py verify      必填检查 + 抽检条数 + 回流声明 + 问答对照 + INDEX.md + sha256 manifest + zip
+  → run_store.py verify      必填检查 + 抽检条数 + 回流声明 + 问答对照 + 模型三关（附录 A 驱动模型列 / 主持人模型 / 扇出回执对账）+ INDEX.md + sha256 manifest + zip
 ```
 
 多方案（对比/价格阶梯）在这一层外面再套一个 study，**run 结构不变**：
@@ -291,6 +291,7 @@ output/runs/<run_id>/
   04_interviews/tasks/*.md         一人一份子代理任务（对话模式下是主持人任务卡）
   04_interviews/results/*.json     子代理原始输出（对话模式不产生）
   04_interviews/transcripts/*.jsonl 逐轮对话记录 <pid>__w<n>.jsonl（对话模式必有，封存时补哈希链）
+  04_interviews/dispatch_log.jsonl  扇出回执：每个子代理一行 pid/model_arg/session_id/kind/ts（主代理写，verify 与 manifest.models 对账）
   04_interviews/coverage.json      探测账本：逐 topic 四态 + 拒答 + 逐文件链（对话模式必有）
   04_interviews/prompts.jsonl      每轮完整提示词（可选）
   04_interviews/responses.json     合并回答（response 供评分，qa 为逐题，归档必填）

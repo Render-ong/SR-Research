@@ -309,6 +309,14 @@ python $S/run_survey.py \
            把结果写入 $RUN/04_interviews/results/p001.json，完成后只回一句。
 ```
 
+**扇出回执（问卷与对话都写）**：每起一个子代理，就往 `04_interviews/dispatch_log.jsonl` 追加一行（`json.dumps` 写、一行一个对象）：
+
+```json
+{"pid": "p001", "model_arg": "lite", "session_id": "sess-...", "kind": "respondent", "ts": "2026-12-10 10:00:00"}
+```
+
+`model_arg` 必须是**实际传给那个子代理的** `model` 参数，与 `manifest.models` 的登记值一致；`kind` 取 `respondent` / `moderator` / `joint`；联合组 `pid` 写组号（`J001`）；主持人由主代理自己担当时 `model_arg` 记「主代理转发」、`session_id` 记 `null`。脚本起不了子代理，这一行只能你写——`verify` 拿它与 `manifest.models` 逐人对账：**不符（含登记 null 却有回执）阻断，无回执只警告并报出 0/N**。它是申报不是证据（伪造与事后补写同样能过），但缺了，「这 10 个人到底用了哪个模型」在档案里就没有第二个来源。
+
 **铁律**：
 
 1. **一个任务文件 = 一个子代理 = 一个全新上下文**；禁止一个子代理连着处理多人，也禁止把多个任务文件拼进同一条提示。**受控例外只有两个**：联合任务 `tasks/J*.md`（一个子代理扮演**同一组**的全部成员并协商，模拟"夫妻商量/采购三人组"），以及合流之后的**追问深挖**（见 6d：另起一个同人设子代理、把原答贴给它续问，只进定性不进评分）。除此之外没有任何例外。
@@ -371,8 +379,11 @@ python $S/validate.py interview --guide "$RUN/01_brief/guide.json" \
 python $S/run_store.py init --run-dir "$RUN" --dialogue --guide "$RUN/01_brief/guide.json" ...
 
 # 3) 生成**主持人**任务卡（一人一场，不是一人一份问卷）
+#    --moderator-model 在 --dialogue 下必填：起了主持人子代理写实际模型名，
+#    主持人由主代理自己担当时写「主代理转发」；缺了脚本直接拒绝，不落半份 manifest
 python $S/run_survey.py --dialogue --guide "$RUN/01_brief/guide.json" \
   --questions "$RUN/01_brief/questions.json" --plan "$RUN/01_brief/plan.json" \
+  --moderator-model "主代理转发" \
   --min-answer-chars 300 --tasks-dir "$RUN/04_interviews" \
   --out "$RUN/04_interviews/responses.json"
 
@@ -672,6 +683,7 @@ output/runs/<run_id>/
   04_interviews/prompts.jsonl      每轮完整提示词（可选）
   04_interviews/responses.json     合并后的回答（response 供评分，qa 为逐题，归档必填）
   04_interviews/qa_matrix.csv      逐题问答矩阵（collect 生成，一题一行，Excel 可开）
+  04_interviews/dispatch_log.jsonl 扇出回执：每起一个子代理一行 pid/model_arg/session_id/kind/ts（主代理写，verify 与 manifest.models 逐人对账）
   04_interviews/audit.json         汇总体检（缺失/雷同/多样性/逐题覆盖率，归档必填）
   05_scores/scores.json            完整 SSR 结果（归档必填）
   05_scores/summary.json           统计事实：分布/稳定性/置信区间/分群/联合组单列/位移表/资料层（归档必填）

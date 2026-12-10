@@ -1078,6 +1078,15 @@ def main() -> int:
     if args.moderator_model and not args.dialogue:
         raise SystemExit("--moderator-model only applies to --dialogue: "
                          "问卷模式没有主持人角色，受访者的模型走 personas.csv 的 model 列")
+    if args.dialogue and not args.moderator_model.strip():
+        # 不设成 argparse 的 required：这参数只在 --dialogue 下有意义，全局必填会让
+        # 所有问卷调用直接报错（硬线 1，CLI 只加不改）。缺了就在分支里拒绝——此前
+        # default="" 让「忘传」静默过关，manifest 里连键都不出现（2026-12-10 实测）。
+        raise SystemExit(
+            "--dialogue requires --moderator-model: 主持人是测量工具的一部分，"
+            "跨模型对照要求两臂主持人相同。主持人由主代理自己担当时写「主代理转发」，"
+            "起了主持人子代理就写实际模型名。不传则 manifest 里没有这个键，"
+            "事后无法证明两臂主持人是否同一。")
     if args.dialogue and args.joint_groups:
         raise SystemExit("--dialogue 不支持联合访谈：一组多人轮流对话会破坏一人一场的隔离")
 
@@ -1382,7 +1391,11 @@ def main() -> int:
         "next_step": (
             "把 tasks/<id>.md 分别交给一个独立无状态子代理（单人任务一人一个，绝不合并到同一上下文）；"
             "唯一例外是联合任务 tasks/J*.md——一个子代理同时扮演该组的全部成员并协商。"
-            "每个子代理把结果写到 results/<id>.json；全部完成后运行 collect_interviews.py。"
+            "每个子代理把结果写到 results/<id>.json；"
+            "每起一个子代理就往 04_interviews/dispatch_log.jsonl 追加一行回执"
+            "（pid / model_arg / session_id / kind / ts，格式见 SKILL.md 第 6 步），"
+            "model_arg 必须是实际传给该子代理的模型名、与 manifest 登记值一致；"
+            "全部完成后运行 collect_interviews.py。"
             if not args.dialogue else
             "tasks/<id>.md 是**主持人**任务卡，一人一场，绝不合并到同一上下文。"
             "子代理环境没有嵌套 Agent 工具（2026-12-08 试点实测），走「主代理转发」："
@@ -1393,6 +1406,9 @@ def main() -> int:
             "转发时显式区分回答/提问并把上一句提问原文回传主持人；"
             "每个 (stimulus, 人设) 全新受访者会话、禁止跨档复用——扇出前落 "
             "04_interviews/agent_sessions.json 映射表，每轮转发前查表；"
+            "每起一个子代理（受访者或主持人）就往 04_interviews/dispatch_log.jsonl 追加一行回执"
+            "（pid / model_arg / session_id / kind / ts，格式见 SKILL.md 第 6 步；"
+            "主持人由主代理自己担当时 model_arg 记「主代理转发」、session_id 记 null）；"
             "并发上限 ≈8（超限静默空返回），每轮转发后断言 transcript 行数 +2 且逐行 JSON 合法。"
             "全部访谈结束后运行 collect_interviews.py --transcripts <那个目录>。"
         ),

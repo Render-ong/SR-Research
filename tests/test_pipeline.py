@@ -3246,6 +3246,7 @@ class DialogueInterviewTests(unittest.TestCase):
                    "--plan", str(run_dir / "01_brief" / "plan.json"),
                    "--questions", str(run_dir / "01_brief" / "questions.json"),
                    "--guide", str(guide), "--dialogue",
+                   "--moderator-model", "主代理转发",
                    "--min-answer-chars", str(min_chars),
                    "--tasks-dir", str(run_dir / "04_interviews"),
                    "--out", str(run_dir / "04_interviews" / "responses.json"))
@@ -3955,6 +3956,7 @@ class ReviewDefencePathsTests(unittest.TestCase):
                 return run(SURVEY_SCRIPT, "--brief", str(brief),
                            "--personas", str(personas), "--questions", str(questions),
                            "--plan", str(plan), "--guide", str(guide), "--dialogue",
+                           "--moderator-model", "主代理转发",
                            "--tasks-dir", str(tasks), "--out", str(out))
 
             first = survey(guide1)
@@ -4517,13 +4519,15 @@ class CrossModelTests(unittest.TestCase):
             manifest = json.loads((t / "iv" / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["dialogue"]["moderator_model"], "glm-x")
 
+            # 2026-12-10：不传不再静默跳过。对话模式必须登记主持人模型，缺了直接拒绝，
+            # 且拒绝时不落半份 manifest——否则档案里会出现一个没有主持人模型的键缺口。
             t2 = t / "no_flag"
             t2.mkdir()
             proc = self._survey_dialogue(t2)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            manifest = json.loads((t2 / "iv" / "manifest.json").read_text(encoding="utf-8"))
-            self.assertNotIn("moderator_model", manifest["dialogue"],
-                             "未传时键不出现，旧档案形状逐字节不变")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--moderator-model", proc.stderr)
+            self.assertFalse((t2 / "iv" / "manifest.json").exists(),
+                             "拒绝时必须什么都不写，不能留下半份 manifest")
 
     def test_moderator_model_requires_dialogue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4544,6 +4548,222 @@ class CrossModelTests(unittest.TestCase):
                        "--out", str(t / "responses.json"))
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("--moderator-model", proc.stderr)
+
+
+class ModelGateTests(unittest.TestCase):
+    """模型三关：附录 A 漏列 / 主持人漏登记 / 传参与登记不符。
+
+    每一条都对应 2026-12-10 的一次真实漏法（漏列、漏登记、统一走 lite 与登记
+    不符），不是预防性脚本——根规则一推论 A 的入场券是事故本身。
+    """
+
+    PERSONA_IDS = ("p001", "p002", "p003", "p004", "p005", "p006", "p007", "p008")
+
+    def _archive(self, tmp: Path) -> Path:
+        run_dir = HardeningTests._archive(tmp)
+        meta = json.loads((run_dir / "00_meta" / "run.json").read_text(encoding="utf-8"))
+        self.assertTrue(meta.get("model_gates_required"),
+                        "init 必须给新档案盖模型关卡开关，否则三条检查对新档案失效")
+        # verify 要求 05_scores/summary.json；它由 analyze 生成，不手写（手写等于伪造统计）。
+        proc = run(STORE_SCRIPT, "analyze", "--run-dir", str(run_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return run_dir
+
+    def _manifest(self, run_dir: Path, models: dict, dialogue: dict | None = None,
+                  extra: dict | None = None) -> None:
+        manifest: dict = {"mode": "subagent", "models": models}
+        if dialogue is not None:
+            manifest["dialogue"] = dialogue
+        if extra:
+            manifest.update(extra)
+        (run_dir / "04_interviews" / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    def _dispatch(self, run_dir: Path, rows: list[dict]) -> None:
+        (run_dir / "04_interviews" / "dispatch_log.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf-8")
+
+    def _verify(self, run_dir: Path):
+        proc = run(STORE_SCRIPT, "verify", "--run-dir", str(run_dir), "--strict",
+                   "--allow-fallback")
+        self.assertNotIn("Traceback", proc.stderr)
+        return proc, json.loads(proc.stdout)
+
+    def _persona_table(self, run_dir: Path, header: list[str]) -> None:
+        report = run_dir / "07_report" / "report.md"
+        report.write_text(
+            report.read_text(encoding="utf-8")
+            + "\n## 附录：问答对照\n\n### A. 人设表\n\n| " + " | ".join(header) + " |\n|"
+            + "---|" * len(header) + "\n| p001 | 参数型 | 35 | 昆明 |\n", encoding="utf-8")
+
+    def test_persona_table_without_model_column_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._persona_table(run_dir, ["编号", "原型", "年龄", "地区"])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 2, result)
+            self.assertTrue(any("驱动模型" in p for p in result["problems"]), result["problems"])
+
+    def test_persona_table_with_model_column_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._persona_table(run_dir, ["编号", "原型", "驱动模型"])
+            proc, result = self._verify(run_dir)
+            self.assertFalse(any("驱动模型" in p for p in result["problems"]), result["problems"])
+            self.assertEqual(proc.returncode, 0, result["problems"])
+
+    def test_legacy_archive_is_not_retro_failed(self) -> None:
+        """没有 model_gates_required 键 = 本次改动之前建的老档案：整段跳过。
+
+        这条比三条正向检查都重要——判死的代价是「旧档案照样能 verify」当场失效。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            meta_path = run_dir / "00_meta" / "run.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.pop("model_gates_required", None)
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            self._persona_table(run_dir, ["编号", "原型", "年龄", "地区"])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 0, result["problems"])
+            self.assertFalse(any("驱动模型" in p for p in result["problems"]))
+
+    def test_dispatch_model_mismatch_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS})
+            self._dispatch(run_dir, [{
+                "pid": "p001", "model_arg": "lite", "session_id": "s1",
+                "kind": "respondent", "ts": "2026-12-10 10:00:00",
+            }])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("p001" in p and "不符" in p for p in result["problems"]),
+                            result["problems"])
+            self.assertTrue(any("没有扇出回执" in w for w in result["warnings"]),
+                            "只有登记没有回执的人必须出现在警告里，不能静默")
+
+    def test_null_registration_with_a_receipt_blocks(self) -> None:
+        """null = CSV 的 model 列没填 = 未指定。未指定却有实际值就是登记与执行不符。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            models = {pid: "model-a" for pid in self.PERSONA_IDS}
+            models["p002"] = None
+            self._manifest(run_dir, models)
+            self._dispatch(run_dir, [{
+                "pid": "p002", "model_arg": "model-a", "session_id": "s2",
+                "kind": "respondent", "ts": "2026-12-10 10:00:00",
+            }])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("未指定" in p for p in result["problems"]), result["problems"])
+
+    def test_registration_without_receipt_only_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS})
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 0, result["problems"])
+            self.assertTrue(any("没有扇出回执" in w for w in result["warnings"]), result["warnings"])
+
+    def test_dialogue_without_moderator_model_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS},
+                           dialogue={"guide": "01_brief/guide.json"})
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("主持人" in p for p in result["problems"]), result["problems"])
+
+    def test_dialogue_with_main_agent_moderator_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS},
+                           dialogue={"moderator_model": "主代理转发"})
+            proc, result = self._verify(run_dir)
+            self.assertFalse(any("主持人" in p for p in result["problems"]), result["problems"])
+
+    def test_persona_table_absent_only_warns(self) -> None:
+        """附录 A 整段没写 → 只警告：这一关拦的是「表在、列缺」，不是「表不在」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            report = run_dir / "07_report" / "report.md"
+            report.write_text(
+                report.read_text(encoding="utf-8")
+                + "\n| 编号 | 轮次 | 题号 | 回答 |\n|---|---|---|---|\n| p001 | 1 | q1 | 嗯 |\n",
+                encoding="utf-8")
+            proc, result = self._verify(run_dir)
+            self.assertFalse(any("驱动模型" in p for p in result["problems"]),
+                             result["problems"])
+            self.assertTrue(any("找不到含「编号」+「原型」" in w for w in result["warnings"]),
+                            result["warnings"])
+
+    def test_joint_receipt_covers_members(self) -> None:
+        """一条 kind=joint 回执按 joint_groups 覆盖全组成员。
+
+        不做这层换算，联合档里每个成员都会被误报「没有回执」——假警告跑几次
+        就没人看了，真正的缺口反而被淹掉。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(
+                run_dir, {pid: "model-a" for pid in self.PERSONA_IDS},
+                extra={"joint_groups": [{"id": "J001", "members": ["p001", "p002"]}]})
+            rows = [{"pid": "J001", "model_arg": "model-a", "session_id": "sJ",
+                     "kind": "joint", "ts": "2026-12-10 10:00:00"}]
+            rows += [{"pid": pid, "model_arg": "model-a", "session_id": "s" + pid,
+                      "kind": "respondent", "ts": "2026-12-10 10:00:00"}
+                     for pid in self.PERSONA_IDS[2:]]
+            self._dispatch(run_dir, rows)
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 0, result["problems"])
+            self.assertFalse(any("没有扇出回执" in w for w in result["warnings"]),
+                             result["warnings"])
+
+    def test_receipt_without_model_arg_blocks(self) -> None:
+        """缺 model_arg 的回执是坏行：记了一笔却没说用了什么，等于没记。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS})
+            self._dispatch(run_dir, [{"pid": "p001", "kind": "respondent",
+                                      "session_id": "s1", "ts": "2026-12-10 10:00:00"}])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(any("第 1 行" in p for p in result["problems"]), result["problems"])
+
+    def test_receipt_for_unregistered_pid_warns(self) -> None:
+        """日志里有人不在 manifest：不阻断（档案仍可读），但必须可数地说出来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            self._manifest(run_dir, {pid: "model-a" for pid in self.PERSONA_IDS})
+            self._dispatch(run_dir, [
+                {"pid": "p001", "model_arg": "model-a", "session_id": "s1",
+                 "kind": "respondent", "ts": "2026-12-10 10:00:00"},
+                {"pid": "p999", "model_arg": "model-a", "session_id": "s9",
+                 "kind": "respondent", "ts": "2026-12-10 10:00:00"},
+            ])
+            proc, result = self._verify(run_dir)
+            self.assertEqual(proc.returncode, 0, result["problems"])
+            self.assertTrue(any("manifest.models 里没有" in w for w in result["warnings"]),
+                            result["warnings"])
+
+    def test_persona_table_prefers_原型_table_over_qa_table(self) -> None:
+        """报告里「编号」列不止一张表（附录 C 也有）时，认带「原型」的那张。
+
+        取第一张会把两张表搞混：附录 C 没有「驱动模型」，取错就是假阻断。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._archive(Path(tmp))
+            report = run_dir / "07_report" / "report.md"
+            report.write_text(
+                report.read_text(encoding="utf-8")
+                + "\n| 编号 | 轮次 | 题号 | 回答 |\n|---|---|---|---|\n| p001 | 1 | q1 | 嗯 |\n"
+                + "\n| 编号 | 原型 | 驱动模型 |\n|---|---|---|\n| p001 | 参数型 | model-a |\n",
+                encoding="utf-8")
+            proc, result = self._verify(run_dir)
+            self.assertFalse(any("驱动模型" in p for p in result["problems"]),
+                             result["problems"])
 
 
 if __name__ == "__main__":
